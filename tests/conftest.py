@@ -90,6 +90,7 @@ def native_connection(qdbd_security, qdbd_settings):
     # Query setup writes to the same qdbd that serves the selected endpoint.
     settings = _cluster_settings("native", qdbd_security, qdbd_settings)
     with quasardb.Cluster(**settings) as conn:
+        conn.purge_all(datetime.timedelta(minutes=1))
         yield conn
 
 
