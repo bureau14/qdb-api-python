@@ -64,9 +64,7 @@ def _write_single_column(
 
 
 @conftest.override_cdtypes("native")
-def test_array_read_write_native_dtypes(
-    array_with_index_and_table, native_insecure_cluster
-):
+def test_array_read_write_native_dtypes(array_with_index_and_table, qdbd_connection):
     """
     * qdbnp.write_arrays()
     * => no conversion
@@ -75,7 +73,7 @@ def test_array_read_write_native_dtypes(
 
     col = table.column_id_by_index(0)
     _write_single_column(
-        native_insecure_cluster,
+        qdbd_connection,
         table,
         col,
         data,
@@ -84,14 +82,14 @@ def test_array_read_write_native_dtypes(
         infer_types=False,
     )
 
-    res = _read_single_column(native_insecure_cluster, table, col)
+    res = _read_single_column(qdbd_connection, table, col)
 
     assert_indexed_arrays_equal((index, data), res)
 
 
 @conftest.override_cdtypes("inferrable")
 def test_array_read_write_inferrable_dtypes(
-    array_with_index_and_table, native_insecure_cluster
+    array_with_index_and_table, qdbd_connection
 ):
     """
     * qdbnp.write_arrays()
@@ -100,18 +98,14 @@ def test_array_read_write_inferrable_dtypes(
     (ctype, dtype, data, index, table) = array_with_index_and_table
 
     col = table.column_id_by_index(0)
-    _write_single_column(
-        native_insecure_cluster, table, col, data, index, infer_types=True
-    )
+    _write_single_column(qdbd_connection, table, col, data, index, infer_types=True)
 
-    res = _read_single_column(native_insecure_cluster, table, col)
+    res = _read_single_column(qdbd_connection, table, col)
     assert_indexed_arrays_equal((index, data), res)
 
 
 @conftest.override_cdtypes("native")
-def test_arrays_read_write_native_dtypes(
-    array_with_index_and_table, native_insecure_cluster
-):
+def test_arrays_read_write_native_dtypes(array_with_index_and_table, qdbd_connection):
     """
     * qdbnp.write_arrays()
     * => pinned writer
@@ -122,7 +116,7 @@ def test_arrays_read_write_native_dtypes(
     col = table.column_id_by_index(0)
     qdbnp.write_arrays(
         [data],
-        native_insecure_cluster,
+        qdbd_connection,
         table,
         index=index,
         dtype=dtype,
@@ -130,14 +124,14 @@ def test_arrays_read_write_native_dtypes(
         push_mode=quasardb.WriterPushMode.Truncate,
     )
 
-    res = _read_single_column(native_insecure_cluster, table, col)
+    res = _read_single_column(qdbd_connection, table, col)
 
     assert_indexed_arrays_equal((index, data), res)
 
 
 @conftest.override_cdtypes("inferrable")
 def test_arrays_read_write_inferrable_dtypes(
-    array_with_index_and_table, native_insecure_cluster
+    array_with_index_and_table, qdbd_connection
 ):
     """
     * qdbnp.write_arrays()
@@ -148,18 +142,14 @@ def test_arrays_read_write_inferrable_dtypes(
     (ctype, dtype, data, index, table) = array_with_index_and_table
 
     col = table.column_id_by_index(0)
-    qdbnp.write_arrays(
-        [data], native_insecure_cluster, table, index=index, infer_types=True
-    )
+    qdbnp.write_arrays([data], qdbd_connection, table, index=index, infer_types=True)
 
-    res = _read_single_column(native_insecure_cluster, table, col)
+    res = _read_single_column(qdbd_connection, table, col)
     assert_indexed_arrays_equal((index, data), res)
 
 
 @conftest.override_cdtypes("native")
-def test_arrays_read_write_data_as_dict(
-    array_with_index_and_table, native_insecure_cluster
-):
+def test_arrays_read_write_data_as_dict(array_with_index_and_table, qdbd_connection):
     """
     * qdbnp.write_arrays()
     * => pinned writer
@@ -170,7 +160,7 @@ def test_arrays_read_write_data_as_dict(
     col = table.column_id_by_index(0)
     qdbnp.write_arrays(
         {col: data},
-        native_insecure_cluster,
+        qdbd_connection,
         table,
         index=index,
         dtype=dtype,
@@ -178,13 +168,13 @@ def test_arrays_read_write_data_as_dict(
         push_mode=quasardb.WriterPushMode.Truncate,
     )
 
-    res = _read_single_column(native_insecure_cluster, table, col)
+    res = _read_single_column(qdbd_connection, table, col)
 
     assert_indexed_arrays_equal((index, data), res)
 
 
 @conftest.override_cdtypes("native")
-def test_provide_index_as_dict(array_with_index_and_table, native_insecure_cluster):
+def test_provide_index_as_dict(array_with_index_and_table, qdbd_connection):
     """
     For convenience, we allow the `$timestamp` index also to provided as a dict
     key.
@@ -196,21 +186,21 @@ def test_provide_index_as_dict(array_with_index_and_table, native_insecure_clust
 
     qdbnp.write_arrays(
         dict_,
-        native_insecure_cluster,
+        qdbd_connection,
         table,
         dtype=dtype,
         infer_types=False,
         truncate=True,
     )
 
-    res = _read_single_column(native_insecure_cluster, table, col)
+    res = _read_single_column(qdbd_connection, table, col)
 
     assert_indexed_arrays_equal((index, data), res)
 
 
 @conftest.override_cdtypes("native")
 def test_provide_index_as_dict_has_no_side_effects_sc16279(
-    array_with_index_and_table, native_insecure_cluster
+    array_with_index_and_table, qdbd_connection
 ):
     """
     In earlier versions of the API, we `pop`'ed the $timestamp from the provided dict without making a
@@ -227,7 +217,7 @@ def test_provide_index_as_dict_has_no_side_effects_sc16279(
     dict_ = {"$timestamp": index, col: data}
     qdbnp.write_arrays(
         dict_,
-        native_insecure_cluster,
+        qdbd_connection,
         table,
         dtype=dtype,
         infer_types=False,
@@ -254,7 +244,7 @@ def test_provide_index_as_dict_has_no_side_effects_sc16279(
 
 @conftest.override_sparsify("none")
 def test_arrays_deduplicate(
-    arrays_with_index_and_table, deduplication_mode, native_insecure_cluster
+    arrays_with_index_and_table, deduplication_mode, qdbd_connection
 ):
     """
     * qdbnp.write_arrays()
@@ -293,7 +283,7 @@ def test_arrays_deduplicate(
         """
         qdbnp.write_arrays(
             [xs],
-            native_insecure_cluster,
+            qdbd_connection,
             table,
             deduplicate="$timestamp",
             deduplication_mode=deduplication_mode,
@@ -301,7 +291,7 @@ def test_arrays_deduplicate(
             dtype=dtype,
             infer_types=False,
         )
-        return _read_single_column(native_insecure_cluster, table, col)
+        return _read_single_column(qdbd_connection, table, col)
 
     res1 = _do_write_read(data1)
     assert_indexed_arrays_equal((index, data1), res1)
@@ -339,9 +329,7 @@ def test_arrays_deduplicate(
 
 
 @conftest.override_cdtypes(np.dtype("unicode"))
-def test_string_array_returns_unicode(
-    array_with_index_and_table, native_insecure_cluster
-):
+def test_string_array_returns_unicode(array_with_index_and_table, qdbd_connection):
     """
     Validates that our C++ backend encodes unicode variable width arrays correctly.
     This yields significantly better performance than using objects, especially if
@@ -352,15 +340,13 @@ def test_string_array_returns_unicode(
     assert dtype == np.dtype("unicode")
 
     col = table.column_id_by_index(0)
-    qdbnp.write_arrays([data], native_insecure_cluster, table, index=index)
+    qdbnp.write_arrays([data], qdbd_connection, table, index=index)
 
-    (idx, xs) = _read_single_column(native_insecure_cluster, table, col)
+    (idx, xs) = _read_single_column(qdbd_connection, table, col)
     assert qdbnp.dtypes_equal(xs.dtype, np.dtype("unicode"))
 
 
-def test_read_arrays_reads_all_columns_when_columns_empty(
-    native_insecure_cluster, table
-):
+def test_read_arrays_reads_all_columns_when_columns_empty(qdbd_connection, table):
     index = np.array(
         [
             np.datetime64("2017-01-01T00:00:00", "ns"),
@@ -392,7 +378,7 @@ def test_read_arrays_reads_all_columns_when_columns_empty(
             tslib._ts_col_name(table): timestamps,
             tslib._symbol_col_name(table): symbols,
         },
-        native_insecure_cluster,
+        qdbd_connection,
         table,
         index=index,
         infer_types=False,
@@ -406,7 +392,7 @@ def test_read_arrays_reads_all_columns_when_columns_empty(
         },
     )
 
-    idx, xs = qdbnp.read_arrays(native_insecure_cluster, [table], column_names=[])
+    idx, xs = qdbnp.read_arrays(qdbd_connection, [table], column_names=[])
 
     np.testing.assert_array_equal(idx, index)
     assert list(xs.keys()) == ["$table"] + [c.name for c in table.list_columns()]
@@ -421,7 +407,7 @@ def test_read_arrays_reads_all_columns_when_columns_empty(
     np.testing.assert_array_equal(xs[tslib._symbol_col_name(table)], symbols)
 
 
-def test_read_arrays_reads_selected_columns_with_ranges(native_insecure_cluster, table):
+def test_read_arrays_reads_selected_columns_with_ranges(qdbd_connection, table):
     index = np.array(
         [
             np.datetime64("2017-01-01T00:00:00", "ns"),
@@ -439,7 +425,7 @@ def test_read_arrays_reads_selected_columns_with_ranges(native_insecure_cluster,
             tslib._double_col_name(table): doubles,
             tslib._int64_col_name(table): integers,
         },
-        native_insecure_cluster,
+        qdbd_connection,
         table,
         index=index,
         infer_types=False,
@@ -453,7 +439,7 @@ def test_read_arrays_reads_selected_columns_with_ranges(native_insecure_cluster,
     ranges = [(index[1], index[2] + np.timedelta64(1, "ns"))]
 
     idx, xs = qdbnp.read_arrays(
-        native_insecure_cluster,
+        qdbd_connection,
         [table],
         batch_size=1,
         column_names=columns,
@@ -467,7 +453,7 @@ def test_read_arrays_reads_selected_columns_with_ranges(native_insecure_cluster,
     np.testing.assert_array_equal(xs[tslib._int64_col_name(table)], integers[1:3])
 
 
-def test_read_arrays_accepts_ranges(native_insecure_cluster, table):
+def test_read_arrays_accepts_ranges(qdbd_connection, table):
     index = np.array(
         [
             np.datetime64("2017-01-01T00:00:00", "ns"),
@@ -480,7 +466,7 @@ def test_read_arrays_accepts_ranges(native_insecure_cluster, table):
 
     qdbnp.write_arrays(
         {tslib._double_col_name(table): doubles},
-        native_insecure_cluster,
+        qdbd_connection,
         table,
         index=index,
         infer_types=False,
@@ -489,7 +475,7 @@ def test_read_arrays_accepts_ranges(native_insecure_cluster, table):
 
     ranges = [(index[1], index[2] + np.timedelta64(1, "ns"))]
     idx, xs = qdbnp.read_arrays(
-        native_insecure_cluster,
+        qdbd_connection,
         [table],
         column_names=[tslib._double_col_name(table)],
         ranges=ranges,
@@ -500,7 +486,7 @@ def test_read_arrays_accepts_ranges(native_insecure_cluster, table):
     np.testing.assert_array_equal(xs[tslib._double_col_name(table)], doubles[1:3])
 
 
-def test_read_arrays_supports_table_object(native_insecure_cluster, table):
+def test_read_arrays_supports_table_object(qdbd_connection, table):
     index = np.array(
         [
             np.datetime64("2017-01-01T00:00:00", "ns"),
@@ -512,7 +498,7 @@ def test_read_arrays_supports_table_object(native_insecure_cluster, table):
 
     qdbnp.write_arrays(
         {tslib._double_col_name(table): doubles},
-        native_insecure_cluster,
+        qdbd_connection,
         table,
         index=index,
         infer_types=False,
@@ -520,7 +506,7 @@ def test_read_arrays_supports_table_object(native_insecure_cluster, table):
     )
 
     idx, xs = qdbnp.read_arrays(
-        native_insecure_cluster,
+        qdbd_connection,
         [table],
         column_names=[tslib._double_col_name(table)],
     )
@@ -530,7 +516,7 @@ def test_read_arrays_supports_table_object(native_insecure_cluster, table):
     np.testing.assert_array_equal(xs[tslib._double_col_name(table)], doubles)
 
 
-def test_read_arrays_supports_table_name(native_insecure_cluster, table):
+def test_read_arrays_supports_table_name(qdbd_connection, table):
     index = np.array(
         [
             np.datetime64("2017-01-01T00:00:00", "ns"),
@@ -542,7 +528,7 @@ def test_read_arrays_supports_table_name(native_insecure_cluster, table):
 
     qdbnp.write_arrays(
         {tslib._double_col_name(table): doubles},
-        native_insecure_cluster,
+        qdbd_connection,
         table,
         index=index,
         infer_types=False,
@@ -550,7 +536,7 @@ def test_read_arrays_supports_table_name(native_insecure_cluster, table):
     )
 
     idx, xs = qdbnp.read_arrays(
-        native_insecure_cluster,
+        qdbd_connection,
         [table.get_name()],
         column_names=[tslib._double_col_name(table)],
     )
@@ -560,12 +546,12 @@ def test_read_arrays_supports_table_name(native_insecure_cluster, table):
     np.testing.assert_array_equal(xs[tslib._double_col_name(table)], doubles)
 
 
-def test_read_arrays_rejects_string_column_names(native_insecure_cluster, table):
+def test_read_arrays_rejects_string_column_names(qdbd_connection, table):
     with pytest.raises(TypeError):
-        qdbnp.read_arrays(native_insecure_cluster, [table], column_names="the_double")
+        qdbnp.read_arrays(qdbd_connection, [table], column_names="the_double")
 
 
-def test_stream_arrays_reads_batched_results(native_insecure_cluster, table):
+def test_stream_arrays_reads_batched_results(qdbd_connection, table):
     index = np.array(
         [
             np.datetime64("2017-01-01T00:00:00", "ns"),
@@ -578,7 +564,7 @@ def test_stream_arrays_reads_batched_results(native_insecure_cluster, table):
 
     qdbnp.write_arrays(
         {tslib._double_col_name(table): doubles},
-        native_insecure_cluster,
+        qdbd_connection,
         table,
         index=index,
         infer_types=False,
@@ -587,7 +573,7 @@ def test_stream_arrays_reads_batched_results(native_insecure_cluster, table):
 
     xs = list(
         qdbnp.stream_arrays(
-            native_insecure_cluster,
+            qdbd_connection,
             [table],
             batch_size=1,
             column_names=[tslib._double_col_name(table)],
@@ -615,66 +601,77 @@ def test_stream_arrays_reads_batched_results(native_insecure_cluster, table):
 ######
 
 
-@pytest.fixture
-def query_array(
-    native_connection, table_name, column_name, gen_array, start_date, row_count
-):
-    return conftest._array_with_index_and_table(
-        native_connection, table_name, column_name, *gen_array, start_date, row_count
-    )
-
-
-@pytest.fixture
-def populated_query_array(query_array, native_connection):
-    _, _, data, index, table = query_array
+def _prepare_query_test(array_with_index_and_table, qdbd_connection):
+    (ctype, dtype, data, index, table) = array_with_index_and_table
 
     col = table.column_id_by_index(0)
-    qdbnp.write_arrays([data], native_connection, table, index=index)
+    qdbnp.write_arrays([data], qdbd_connection, table, index=index)
     q = 'SELECT $timestamp, {} FROM "{}"'.format(col, table.get_name())
 
     return (data, index, col, q)
 
 
-def test_query_valid_results(cluster_connection, populated_query_array):
-    (data, index, col, q) = populated_query_array
+@conftest.override_cluster_endpoints()
+def test_query_valid_results(
+    array_with_index_and_table, qdbd_connection, native_connection
+):
+    (data, index, col, q) = _prepare_query_test(
+        array_with_index_and_table, native_connection
+    )
 
-    (idx, res) = qdbnp.query(cluster_connection, q, index="$timestamp")
+    (idx, res) = qdbnp.query(qdbd_connection, q, index="$timestamp")
     assert_indexed_arrays_equal((index, data), (idx, res[0]))
 
 
-def test_query_unknown_index(cluster_connection, populated_query_array):
-    (data, index, col, q) = populated_query_array
+@conftest.override_cluster_endpoints()
+def test_query_unknown_index(
+    array_with_index_and_table, qdbd_connection, native_connection
+):
+    (data, index, col, q) = _prepare_query_test(
+        array_with_index_and_table, native_connection
+    )
 
     with pytest.raises(KeyError):
-        qdbnp.query(cluster_connection, q, index="fooasbsdaog")
+        qdbnp.query(qdbd_connection, q, index="fooasbsdaog")
 
 
-def test_query_iota_index(cluster_connection, populated_query_array):
-    (data, index, col, q) = populated_query_array
+@conftest.override_cluster_endpoints()
+def test_query_iota_index(
+    array_with_index_and_table, qdbd_connection, native_connection
+):
+    (data, index, col, q) = _prepare_query_test(
+        array_with_index_and_table, native_connection
+    )
 
     # Simple test which just ensures when no explicit index is provided,
     # we get numbered "iota"-range back instead.
-    (idx, res) = qdbnp.query(cluster_connection, q)
+    (idx, res) = qdbnp.query(qdbd_connection, q)
 
     # A range of 1,2,3,4 etc will have a diff of exactly 1 for each item
     idx_ = np.diff(idx)
     assert np.all(idx_ == 1)
 
 
+@conftest.override_cluster_endpoints()
 @conftest.override_sparsify("partial")
-def test_query_masked_index(cluster_connection, populated_query_array):
-    (data, index, col, q) = populated_query_array
+def test_query_masked_index(
+    array_with_index_and_table, qdbd_connection, native_connection
+):
+    (data, index, col, q) = _prepare_query_test(
+        array_with_index_and_table, native_connection
+    )
 
     with pytest.raises(ValueError):
         # We know we always have a partially masked array
-        qdbnp.query(cluster_connection, q, index=col)
+        qdbnp.query(qdbd_connection, q, index=col)
 
 
-def test_query_empty_result(cluster_connection, query_array):
-    (ctype, dtype, data, index, table) = query_array
+@conftest.override_cluster_endpoints()
+def test_query_empty_result(array_with_index_and_table, qdbd_connection):
+    (ctype, dtype, data, index, table) = array_with_index_and_table
 
     q = 'SELECT * FROM "{}"'.format(table.get_name())
-    (idx, res) = qdbnp.query(cluster_connection, q)
+    (idx, res) = qdbnp.query(qdbd_connection, q)
 
     assert len(idx) == 0
     assert len(res) == len(idx)
@@ -682,8 +679,8 @@ def test_query_empty_result(cluster_connection, query_array):
 
 @conftest.override_sparsify("none")
 @conftest.override_cdtypes([np.dtype("int64"), np.dtype("float64")])
-def test_query_insert(cluster_connection, query_array):
-    (ctype, dtype, data, index, table) = query_array
+def test_query_insert(array_with_index_and_table, qdbd_connection):
+    (ctype, dtype, data, index, table) = array_with_index_and_table
 
     col = table.column_id_by_index(0)
     val = data[0]
@@ -691,16 +688,14 @@ def test_query_insert(cluster_connection, query_array):
     q = 'INSERT INTO "{}" ($timestamp, {}) VALUES (NOW(), {})'.format(
         table.get_name(), col, val
     )
-    (idx, res) = qdbnp.query(cluster_connection, q)
+    (idx, res) = qdbnp.query(qdbd_connection, q)
 
     assert len(idx) == 0
     assert len(res) == len(idx)
 
 
-def test_regression_sc10919_sc10933(
-    native_insecure_cluster, table_name, start_date, row_count
-):
-    t = native_insecure_cluster.table(table_name)
+def test_regression_sc10919_sc10933(qdbd_connection, table_name, start_date, row_count):
+    t = qdbd_connection.table(table_name)
 
     # Specific regresion test used in Python user guide / API documentation
     cols = [
@@ -724,19 +719,19 @@ def test_regression_sc10919_sc10933(
         "volume": np.random.randint(10000, 20000, row_count),
     }
 
-    qdbnp.write_arrays(data, native_insecure_cluster, t, index=idx, infer_types=False)
+    qdbnp.write_arrays(data, qdbd_connection, t, index=idx, infer_types=False)
 
     # Retrieve just a single column, so that we know for sure we didn't
     # accidentally insert all null values.
     q = 'SELECT open FROM "{}"'.format(table_name)
-    (idx, (res)) = qdbnp.query(native_insecure_cluster, q)
+    (idx, (res)) = qdbnp.query(qdbd_connection, q)
 
 
-def test_regression_sc11333(native_insecure_cluster, table_name, start_date, row_count):
+def test_regression_sc11333(qdbd_connection, table_name, start_date, row_count):
     """
     Ensures that we can provide data as numpy arrays as well as regular lists.
     """
-    t = native_insecure_cluster.table(table_name)
+    t = qdbd_connection.table(table_name)
 
     # Specific regresion test used in Python user guide / API documentation
     cols = [
@@ -766,43 +761,37 @@ def test_regression_sc11333(native_insecure_cluster, table_name, start_date, row
     assert len(data[0]) == len(cols)
 
     with pytest.raises(qdbnp.InvalidDataCardinalityError):
-        qdbnp.write_arrays(
-            data, native_insecure_cluster, t, index=idx, infer_types=False
-        )
+        qdbnp.write_arrays(data, qdbd_connection, t, index=idx, infer_types=False)
 
     data = data.transpose()
-    qdbnp.write_arrays(data, native_insecure_cluster, t, index=idx, infer_types=True)
+    qdbnp.write_arrays(data, qdbd_connection, t, index=idx, infer_types=True)
 
     cols = ["open", "close", "volume"]
     for i in range(len(cols)):
         col = cols[i]
 
-        res = _read_single_column(native_insecure_cluster, t, col)
+        res = _read_single_column(qdbd_connection, t, col)
         assert_indexed_arrays_equal((idx, data[i]), res)
 
 
-def test_write_through_flag(arrays_with_index_and_table, native_insecure_cluster):
+def test_write_through_flag(arrays_with_index_and_table, qdbd_connection):
     (ctype, dtype, data, index, table) = arrays_with_index_and_table
 
     col = table.column_id_by_index(0)
     qdbnp.write_arrays(
-        [data[0]], native_insecure_cluster, table, index=index, write_through=True
+        [data[0]], qdbd_connection, table, index=index, write_through=True
     )
 
-    res = _read_single_column(native_insecure_cluster, table, col)
+    res = _read_single_column(qdbd_connection, table, col)
     assert_indexed_arrays_equal((index, data[0]), res)
 
 
 def test_write_through_flag_throws_when_incorrect(
-    arrays_with_index_and_table, native_insecure_cluster
+    arrays_with_index_and_table, qdbd_connection
 ):
     (ctype, dtype, data, index, table) = arrays_with_index_and_table
 
     with pytest.raises(quasardb.InvalidArgumentError):
         qdbnp.write_arrays(
-            [data[0]],
-            native_insecure_cluster,
-            table,
-            index=index,
-            write_through="wrong!",
+            [data[0]], qdbd_connection, table, index=index, write_through="wrong!"
         )

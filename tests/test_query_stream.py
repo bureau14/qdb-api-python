@@ -3,6 +3,7 @@ import math
 from contextlib import contextmanager
 
 import pytest
+import conftest
 import numpy as np
 import numpy.ma as ma
 import pandas as pd
@@ -18,7 +19,7 @@ all_value_types = ["double", "int64", "blob", "string", "timestamp", "symbol"]
 
 
 def _batch_size_and_row_count(
-    cluster_connection,
+    qdbd_connection,
     *,
     native_batch_size=32,
     native_row_count=100,
@@ -27,7 +28,7 @@ def _batch_size_and_row_count(
 ):
     # Exercise multiple batches on each transport. The REST server uses larger
     # Arrow batches, while small native batches keep the test data set small.
-    if isinstance(cluster_connection, quasardb.RestCluster):
+    if isinstance(qdbd_connection, quasardb.RestCluster):
         return rest_batch_size, rest_row_count
     return native_batch_size, native_row_count
 
@@ -51,24 +52,25 @@ def _concat_column(batches, column_name):
 # Equivalence vs query_numpy
 
 
+@conftest.override_cluster_endpoints()
 @pytest.mark.parametrize("value_type", all_value_types)
 def test_stream_query_equals_query_numpy(
-    cluster_connection, value_type, native_connection, query_table, intervals
+    qdbd_connection, value_type, native_connection, table, intervals
 ):
-    batch_size, row_count = _batch_size_and_row_count(cluster_connection)
+    batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
     qlib._insert_points(
         value_type,
         native_connection,
-        query_table,
+        table,
         intervals=intervals,
         points=row_count,
     )
-    column_name = qlib._column_name(query_table, value_type)
-    query = _select_column_query(query_table, column_name)
+    column_name = qlib._column_name(table, value_type)
+    query = _select_column_query(table, column_name)
 
     expected = dict(native_connection.query_numpy(query))
 
-    batches = _stream_batches(cluster_connection, query, batch_size=batch_size)
+    batches = _stream_batches(qdbd_connection, query, batch_size=batch_size)
     assert len(batches) > 1
     streamed = _concat_column(batches, column_name)
 
@@ -80,16 +82,17 @@ def test_stream_query_equals_query_numpy(
 # Batching contract
 
 
-def test_native_stream_query_batching_contract(
-    native_connection, query_table, intervals, row_count, reader_batch_size
+@conftest.override_cluster_endpoints(transports=("native",))
+def test_stream_query_batching_contract(
+    qdbd_connection, table, intervals, row_count, reader_batch_size
 ):
     qlib._insert_points(
-        "double", native_connection, query_table, intervals=intervals, points=row_count
+        "double", qdbd_connection, table, intervals=intervals, points=row_count
     )
-    column_name = qlib._column_name(query_table, "double")
-    query = _select_column_query(query_table, column_name)
+    column_name = qlib._column_name(table, "double")
+    query = _select_column_query(table, column_name)
 
-    with native_connection.stream_query(query, batch_size=reader_batch_size) as stream:
+    with qdbd_connection.stream_query(query, batch_size=reader_batch_size) as stream:
         assert stream.get_batch_size() == reader_batch_size
         batches = list(stream)
 
@@ -103,6 +106,7 @@ def test_native_stream_query_batching_contract(
     assert len(batches[-1][column_name]) == remainder
 
 
+@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
 @pytest.mark.parametrize(
     ("reader_batch_size", "row_count"),
     [(2048, 3 * 2048 + 1), (65536, 100)],
@@ -111,16 +115,16 @@ def test_native_stream_query_batching_contract(
 def test_rest_stream_query_batching_contract(
     rest_connection,
     native_connection,
-    query_table,
+    table,
     intervals,
     row_count,
     reader_batch_size,
 ):
     qlib._insert_points(
-        "double", native_connection, query_table, intervals=intervals, points=row_count
+        "double", native_connection, table, intervals=intervals, points=row_count
     )
-    column_name = qlib._column_name(query_table, "double")
-    query = _select_column_query(query_table, column_name)
+    column_name = qlib._column_name(table, "double")
+    query = _select_column_query(table, column_name)
     batches = _stream_batches(rest_connection, query, reader_batch_size)
 
     assert all(0 < len(batch[column_name]) <= reader_batch_size for batch in batches)
@@ -130,29 +134,30 @@ def test_rest_stream_query_batching_contract(
     )
 
 
+@conftest.override_cluster_endpoints()
 def test_stream_query_default_batch_size(
-    cluster_connection, native_connection, query_table, intervals
+    qdbd_connection, native_connection, table, intervals
 ):
-    _, row_count = _batch_size_and_row_count(cluster_connection)
+    _, row_count = _batch_size_and_row_count(qdbd_connection)
     qlib._insert_points(
         "double",
         native_connection,
-        query_table,
+        table,
         intervals=intervals,
         points=row_count,
     )
-    column_name = qlib._column_name(query_table, "double")
-    query = _select_column_query(query_table, column_name)
+    column_name = qlib._column_name(table, "double")
+    query = _select_column_query(table, column_name)
 
-    with cluster_connection.stream_query(query) as stream:
-        if isinstance(cluster_connection, quasardb.quasardb.Cluster):
+    with qdbd_connection.stream_query(query) as stream:
+        if isinstance(qdbd_connection, quasardb.quasardb.Cluster):
             assert stream.get_batch_size() == 0
         batches = list(stream)
 
     assert sum(len(batch[column_name]) for batch in batches) == row_count
     # Native zero requests the complete result in one batch. The REST
     # server may split these rows across any number of Arrow batches.
-    if isinstance(cluster_connection, quasardb.quasardb.Cluster):
+    if isinstance(qdbd_connection, quasardb.quasardb.Cluster):
         assert len(batches) == 1
     else:
         assert all(0 < len(batch[column_name]) <= 2048 for batch in batches)
@@ -162,22 +167,21 @@ def test_stream_query_default_batch_size(
 # Argument handling
 
 
-def test_stream_query_batch_size_is_keyword_only(cluster_connection, query_table):
-    query = 'SELECT * FROM "{}"'.format(query_table.get_name())
+@conftest.override_cluster_endpoints()
+def test_stream_query_batch_size_is_keyword_only(qdbd_connection, table):
+    query = 'SELECT * FROM "{}"'.format(table.get_name())
 
     with pytest.raises(TypeError):
-        cluster_connection.stream_query(query, 100)
+        qdbd_connection.stream_query(query, 100)
 
 
 ##
 # Lifecycle errors
 
 
-def test_native_stream_query_cannot_iterate_without_enter(
-    native_insecure_cluster, table
-):
+def test_stream_query_cannot_iterate_without_enter(qdbd_connection, table):
     query = 'SELECT * FROM "{}"'.format(table.get_name())
-    stream = native_insecure_cluster.stream_query(query)
+    stream = qdbd_connection.stream_query(query)
 
     with pytest.raises(quasardb.UninitializedError):
         _ = list(stream)
@@ -192,22 +196,23 @@ def test_query_reader_cannot_be_instantiated_directly():
 # Empty result
 
 
-def test_stream_query_empty_result_yields_zero_batches(cluster_connection, query_table):
+@conftest.override_cluster_endpoints()
+def test_stream_query_empty_result_yields_zero_batches(qdbd_connection, table):
     query = 'SELECT * FROM "{}" IN RANGE(2016-01-01, 2016-12-12)'.format(
-        query_table.get_name()
+        table.get_name()
     )
 
-    with cluster_connection.stream_query(query) as stream:
+    with qdbd_connection.stream_query(query) as stream:
         assert list(stream) == []
 
 
-def test_stream_query_dml_yields_zero_batches(cluster_connection, query_table):
+def test_stream_query_dml_yields_zero_batches(qdbd_connection, table):
     # DML statements return no result set: the C result stays NULL.
     query = 'INSERT INTO "{}" ($timestamp, "{}") VALUES (NOW(), 1.0)'.format(
-        query_table.get_name(), tslib._double_col_name(query_table)
+        table.get_name(), tslib._double_col_name(table)
     )
 
-    with cluster_connection.stream_query(query) as stream:
+    with qdbd_connection.stream_query(query) as stream:
         assert list(stream) == []
 
 
@@ -215,11 +220,12 @@ def test_stream_query_dml_yields_zero_batches(cluster_connection, query_table):
 # Schema-kind stability across batches
 
 
+@conftest.override_cluster_endpoints()
 def test_stream_query_schema_stable_when_first_batch_all_null(
-    cluster_connection, native_connection, query_table, intervals
+    qdbd_connection, native_connection, table, intervals
 ):
     batch_size, row_count = _batch_size_and_row_count(
-        cluster_connection, native_batch_size=50
+        qdbd_connection, native_batch_size=50
     )
     start_time = tslib._start_time(intervals)
 
@@ -231,11 +237,11 @@ def test_stream_query_schema_stable_when_first_batch_all_null(
     mask[:batch_size] = True
     xs = ma.array(data=values, mask=mask)
 
-    column_name = tslib._double_col_name(query_table)
-    qlib._write_points(native_connection, query_table, column_name, (timestamps, xs))
+    column_name = tslib._double_col_name(table)
+    qlib._write_points(native_connection, table, column_name, (timestamps, xs))
 
-    query = _select_column_query(query_table, column_name)
-    batches = _stream_batches(cluster_connection, query, batch_size=batch_size)
+    query = _select_column_query(table, column_name)
+    batches = _stream_batches(qdbd_connection, query, batch_size=batch_size)
     assert len(batches) > 1
 
     assert sum(len(batch[column_name]) for batch in batches) == row_count
@@ -246,32 +252,33 @@ def test_stream_query_schema_stable_when_first_batch_all_null(
         assert array.dtype == np.dtype("float64")
         np.testing.assert_array_equal(array.mask, mask[offset : offset + len(array)])
         offset += len(array)
-    if isinstance(cluster_connection, quasardb.quasardb.Cluster):
+    if isinstance(qdbd_connection, quasardb.quasardb.Cluster):
         assert len(batches) == 2
         assert ma.count_masked(batches[0][column_name]) == batch_size
         assert ma.count_masked(batches[1][column_name]) == 0
 
 
+@conftest.override_cluster_endpoints()
 def test_stream_query_entirely_null_column_preserves_mask(
-    cluster_connection, native_connection, query_table, intervals
+    qdbd_connection, native_connection, table, intervals
 ):
     batch_size, row_count = _batch_size_and_row_count(
-        cluster_connection, native_batch_size=50
+        qdbd_connection, native_batch_size=50
     )
     # Writing doubles creates rows; selecting a column that was never written
     # yields all-null cells for those rows.
     qlib._insert_points(
-        "double", native_connection, query_table, intervals=intervals, points=row_count
+        "double", native_connection, table, intervals=intervals, points=row_count
     )
-    column_name = tslib._int64_col_name(query_table)
-    query = _select_column_query(query_table, column_name)
+    column_name = tslib._int64_col_name(table)
+    query = _select_column_query(table, column_name)
 
-    batches = _stream_batches(cluster_connection, query, batch_size=batch_size)
+    batches = _stream_batches(qdbd_connection, query, batch_size=batch_size)
 
     assert sum(len(batch[column_name]) for batch in batches) == row_count
     # The native schema probe falls back to float64 when it sees only nulls.
     # The REST Arrow schema carries the column's declared int64 type.
-    if isinstance(cluster_connection, quasardb.quasardb.Cluster):
+    if isinstance(qdbd_connection, quasardb.quasardb.Cluster):
         assert len(batches) == 2
         expected_dtype = np.dtype("float64")
     else:
@@ -288,8 +295,9 @@ def test_stream_query_entirely_null_column_preserves_mask(
 # Mixed-type columns
 
 
+@conftest.override_cluster_endpoints()
 def test_stream_query_mixed_type_column_raises(
-    cluster_connection, native_connection, entry_name, intervals
+    qdbd_connection, native_connection, entry_name, intervals
 ):
     start_time = tslib._start_time(intervals)
 
@@ -310,15 +318,15 @@ def test_stream_query_mixed_type_column_raises(
 
     query = 'SELECT the_col FROM "{}", "{}"'.format(t1_name, t2_name)
 
-    if isinstance(cluster_connection, quasardb.quasardb.Cluster):
+    if isinstance(qdbd_connection, quasardb.quasardb.Cluster):
         # Native results carry a tag per cell. The mismatch surfaces during iteration.
-        with cluster_connection.stream_query(query) as stream:
+        with qdbd_connection.stream_query(query) as stream:
             with pytest.raises(quasardb.IncompatibleTypeError):
                 list(stream)
     else:
         # qdb-rest rejects the mixed column with HTTP 400 before sending an Arrow schema.
         with pytest.raises(quasardb.InvalidQueryError):
-            with cluster_connection.stream_query(query):
+            with qdbd_connection.stream_query(query):
                 pass
 
 
@@ -326,25 +334,26 @@ def test_stream_query_mixed_type_column_raises(
 # numpy layer
 
 
+@conftest.override_cluster_endpoints()
 @pytest.mark.parametrize("value_type", all_value_types)
 def test_qdbnp_stream_query_equals_query(
-    cluster_connection, value_type, native_connection, query_table, intervals
+    qdbd_connection, value_type, native_connection, table, intervals
 ):
-    batch_size, row_count = _batch_size_and_row_count(cluster_connection)
+    batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
     qlib._insert_points(
         value_type,
         native_connection,
-        query_table,
+        table,
         intervals=intervals,
         points=row_count,
     )
-    column_name = qlib._column_name(query_table, value_type)
-    query = _select_column_query(query_table, column_name)
+    column_name = qlib._column_name(table, value_type)
+    query = _select_column_query(table, column_name)
 
-    (expected_idx, expected_cols) = qdbnp.query(cluster_connection, query, dict=True)
+    (expected_idx, expected_cols) = qdbnp.query(qdbd_connection, query, dict=True)
 
     batches = list(
-        qdbnp.stream_query(cluster_connection, query, dict=True, batch_size=batch_size)
+        qdbnp.stream_query(qdbd_connection, query, dict=True, batch_size=batch_size)
     )
 
     assert len(batches) > 1
@@ -356,24 +365,25 @@ def test_qdbnp_stream_query_equals_query(
     assert_ma_equal(streamed_col, expected_cols[column_name])
 
 
+@conftest.override_cluster_endpoints()
 def test_qdbnp_stream_query_default_index_is_offset_aware(
-    cluster_connection, native_connection, query_table, intervals
+    qdbd_connection, native_connection, table, intervals
 ):
-    batch_size, row_count = _batch_size_and_row_count(cluster_connection)
+    batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
 
     qlib._insert_points(
         "double",
         native_connection,
-        query_table,
+        table,
         intervals=intervals,
         points=row_count,
     )
-    column_name = qlib._column_name(query_table, "double")
-    query = _select_column_query(query_table, column_name)
+    column_name = qlib._column_name(table, "double")
+    query = _select_column_query(table, column_name)
 
     idx_batches = []
     offset = 0
-    for idx, _ in qdbnp.stream_query(cluster_connection, query, batch_size=batch_size):
+    for idx, _ in qdbnp.stream_query(qdbd_connection, query, batch_size=batch_size):
         np.testing.assert_array_equal(idx, np.arange(offset, offset + len(idx)))
         idx_batches.append(idx)
         offset += len(idx)
@@ -382,23 +392,22 @@ def test_qdbnp_stream_query_default_index_is_offset_aware(
     np.testing.assert_array_equal(np.concatenate(idx_batches), np.arange(row_count))
 
 
+@conftest.override_cluster_endpoints()
 def test_qdbnp_stream_query_named_index(
-    cluster_connection, native_connection, query_table, intervals
+    qdbd_connection, native_connection, table, intervals
 ):
-    batch_size, row_count = _batch_size_and_row_count(cluster_connection)
+    batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
     qlib._insert_points(
-        "double", native_connection, query_table, intervals=intervals, points=row_count
+        "double", native_connection, table, intervals=intervals, points=row_count
     )
-    column_name = qlib._column_name(query_table, "double")
-    query = 'SELECT $timestamp, "{}" FROM "{}"'.format(
-        column_name, query_table.get_name()
-    )
+    column_name = qlib._column_name(table, "double")
+    query = 'SELECT $timestamp, "{}" FROM "{}"'.format(column_name, table.get_name())
 
-    (expected_idx, _) = qdbnp.query(cluster_connection, query, index="$timestamp")
+    (expected_idx, _) = qdbnp.query(qdbd_connection, query, index="$timestamp")
 
     idx_batches = []
     for idx, cols in qdbnp.stream_query(
-        cluster_connection, query, index="$timestamp", dict=True, batch_size=batch_size
+        qdbd_connection, query, index="$timestamp", dict=True, batch_size=batch_size
     ):
         assert idx.dtype.kind == "M"
         assert "$timestamp" not in cols
@@ -407,83 +416,79 @@ def test_qdbnp_stream_query_named_index(
     np.testing.assert_array_equal(np.concatenate(idx_batches), expected_idx)
 
 
+@conftest.override_cluster_endpoints()
 def test_qdbnp_stream_query_dict_and_list_shapes(
-    cluster_connection, native_connection, query_table, intervals
+    qdbd_connection, native_connection, table, intervals
 ):
-    batch_size, row_count = _batch_size_and_row_count(cluster_connection)
+    batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
     qlib._insert_points(
-        "double", native_connection, query_table, intervals=intervals, points=row_count
+        "double", native_connection, table, intervals=intervals, points=row_count
     )
-    column_name = qlib._column_name(query_table, "double")
-    query = 'SELECT $timestamp, "{}" FROM "{}"'.format(
-        column_name, query_table.get_name()
-    )
+    column_name = qlib._column_name(table, "double")
+    query = 'SELECT $timestamp, "{}" FROM "{}"'.format(column_name, table.get_name())
 
     for _, cols in qdbnp.stream_query(
-        cluster_connection, query, index="$timestamp", dict=True, batch_size=batch_size
+        qdbd_connection, query, index="$timestamp", dict=True, batch_size=batch_size
     ):
         assert isinstance(cols, dict)
         assert list(cols.keys()) == [column_name]
 
     for _, cols in qdbnp.stream_query(
-        cluster_connection, query, index="$timestamp", dict=False, batch_size=batch_size
+        qdbd_connection, query, index="$timestamp", dict=False, batch_size=batch_size
     ):
         assert isinstance(cols, list)
         assert len(cols) == 1
 
 
-def test_qdbnp_stream_query_empty_result_yields_zero_batches(
-    cluster_connection, query_table
-):
+@conftest.override_cluster_endpoints()
+def test_qdbnp_stream_query_empty_result_yields_zero_batches(qdbd_connection, table):
     query = 'SELECT * FROM "{}" IN RANGE(2016-01-01, 2016-12-12)'.format(
-        query_table.get_name()
+        table.get_name()
     )
 
-    assert list(qdbnp.stream_query(cluster_connection, query)) == []
+    assert list(qdbnp.stream_query(qdbd_connection, query)) == []
 
 
-def test_qdbnp_stream_query_dml_yields_zero_batches(cluster_connection, query_table):
+def test_qdbnp_stream_query_dml_yields_zero_batches(qdbd_connection, table):
     query = 'INSERT INTO "{}" ($timestamp, "{}") VALUES (NOW(), 1.0)'.format(
-        query_table.get_name(), tslib._double_col_name(query_table)
+        table.get_name(), tslib._double_col_name(table)
     )
 
-    assert list(qdbnp.stream_query(cluster_connection, query)) == []
+    assert list(qdbnp.stream_query(qdbd_connection, query)) == []
 
 
+@conftest.override_cluster_endpoints()
 def test_qdbnp_stream_query_masked_named_index_raises(
-    cluster_connection, native_connection, query_table, intervals
+    qdbd_connection, native_connection, table, intervals
 ):
     # Writing doubles creates rows; the int64 column was never written, so
     # selecting it yields an all-null (fully masked) column, which is invalid
     # as an index.
     qlib._insert_points(
-        "double", native_connection, query_table, intervals=intervals, points=100
+        "double", native_connection, table, intervals=intervals, points=100
     )
-    column_name = tslib._int64_col_name(query_table)
-    query = _select_column_query(query_table, column_name)
+    column_name = tslib._int64_col_name(table)
+    query = _select_column_query(table, column_name)
 
     with pytest.raises(ValueError):
-        list(qdbnp.stream_query(cluster_connection, query, index=column_name))
+        list(qdbnp.stream_query(qdbd_connection, query, index=column_name))
 
 
+@conftest.override_cluster_endpoints(transports=("native",))
 def test_qdbnp_query_equals_stream_query_concat(
-    native_connection, query_table, intervals, row_count, reader_batch_size
+    qdbd_connection, table, intervals, row_count, reader_batch_size
 ):
     qlib._insert_points(
-        "double",
-        native_connection,
-        query_table,
-        intervals=intervals,
-        points=row_count,
+        "double", qdbd_connection, table, intervals=intervals, points=row_count
     )
-    column_name = qlib._column_name(query_table, "double")
-    query = _select_column_query(query_table, column_name)
+    column_name = qlib._column_name(table, "double")
+    query = _select_column_query(table, column_name)
 
-    (expected_idx, expected_cols) = qdbnp.query(native_connection, query, dict=True)
+    (expected_idx, expected_cols) = qdbnp.query(qdbd_connection, query, dict=True)
 
     batches = list(
         qdbnp.stream_query(
-            native_connection, query, dict=True, batch_size=reader_batch_size
+            qdbd_connection, query, dict=True, batch_size=reader_batch_size
         )
     )
     assert len(batches) == math.ceil(row_count / reader_batch_size)
@@ -523,23 +528,24 @@ def test_qdbpd_query_equals_stream_query_concat(
 
 
 # Contract: stream/concat equivalence holds for every column value type.
+@conftest.override_cluster_endpoints()
 @pytest.mark.parametrize("value_type", all_value_types)
 def test_qdbpd_query_all_value_types(
-    cluster_connection, value_type, native_connection, query_table, intervals
+    qdbd_connection, value_type, native_connection, table, intervals
 ):
-    batch_size, row_count = _batch_size_and_row_count(cluster_connection)
+    batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
     qlib._insert_points(
         value_type,
         native_connection,
-        query_table,
+        table,
         intervals=intervals,
         points=row_count,
     )
-    column_name = qlib._column_name(query_table, value_type)
-    query = _select_column_query(query_table, column_name)
+    column_name = qlib._column_name(table, value_type)
+    query = _select_column_query(table, column_name)
 
-    expected = qdbpd.query(cluster_connection, query)
-    batches = list(qdbpd.stream_query(cluster_connection, query, batch_size=batch_size))
+    expected = qdbpd.query(qdbd_connection, query)
+    batches = list(qdbpd.stream_query(qdbd_connection, query, batch_size=batch_size))
     assert len(batches) > 1
     assert all(0 < len(frame) <= batch_size for frame in batches)
     streamed = pd.concat(batches)
@@ -553,24 +559,25 @@ def test_qdbpd_query_all_value_types(
 
 # Contract: the default index is a running 0..n-1 named "$index" that
 # continues across batches.
+@conftest.override_cluster_endpoints()
 def test_qdbpd_stream_query_default_index(
-    cluster_connection, native_connection, query_table, intervals
+    qdbd_connection, native_connection, table, intervals
 ):
-    batch_size, row_count = _batch_size_and_row_count(cluster_connection)
+    batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
 
     qlib._insert_points(
         "double",
         native_connection,
-        query_table,
+        table,
         intervals=intervals,
         points=row_count,
     )
-    column_name = qlib._column_name(query_table, "double")
-    query = _select_column_query(query_table, column_name)
+    column_name = qlib._column_name(table, "double")
+    query = _select_column_query(table, column_name)
 
     batches = []
     offset = 0
-    for df in qdbpd.stream_query(cluster_connection, query, batch_size=batch_size):
+    for df in qdbpd.stream_query(qdbd_connection, query, batch_size=batch_size):
         assert df.index.name == "$index"
         np.testing.assert_array_equal(
             df.index.to_numpy(), np.arange(offset, offset + len(df))
@@ -586,20 +593,19 @@ def test_qdbpd_stream_query_default_index(
 
 # Contract: a named index column becomes the DataFrame index and is removed
 # from the columns.
+@conftest.override_cluster_endpoints()
 def test_qdbpd_stream_query_named_index(
-    cluster_connection, native_connection, query_table, intervals
+    qdbd_connection, native_connection, table, intervals
 ):
-    batch_size, row_count = _batch_size_and_row_count(cluster_connection)
+    batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
     qlib._insert_points(
-        "double", native_connection, query_table, intervals=intervals, points=row_count
+        "double", native_connection, table, intervals=intervals, points=row_count
     )
-    column_name = qlib._column_name(query_table, "double")
-    query = 'SELECT $timestamp, "{}" FROM "{}"'.format(
-        column_name, query_table.get_name()
-    )
+    column_name = qlib._column_name(table, "double")
+    query = 'SELECT $timestamp, "{}" FROM "{}"'.format(column_name, table.get_name())
 
     for df in qdbpd.stream_query(
-        cluster_connection, query, index="$timestamp", batch_size=batch_size
+        qdbd_connection, query, index="$timestamp", batch_size=batch_size
     ):
         assert df.index.name == "$timestamp"
         assert df.index.dtype.kind == "M"
@@ -608,25 +614,26 @@ def test_qdbpd_stream_query_named_index(
 
 # Contract: an empty result streams zero DataFrames, while query() preserves
 # the legacy empty shape (empty frame with named index).
-def test_qdbpd_query_empty_result(cluster_connection, query_table):
+@conftest.override_cluster_endpoints()
+def test_qdbpd_query_empty_result(qdbd_connection, table):
     query = 'SELECT * FROM "{}" IN RANGE(2016-01-01, 2016-12-12)'.format(
-        query_table.get_name()
+        table.get_name()
     )
 
-    assert list(qdbpd.stream_query(cluster_connection, query)) == []
+    assert list(qdbpd.stream_query(qdbd_connection, query)) == []
 
-    df = qdbpd.query(cluster_connection, query)
+    df = qdbpd.query(qdbd_connection, query)
     assert len(df) == 0
     assert df.index.name == "$index"
 
 
 # Contract: DML statements yield zero DataFrames.
-def test_qdbpd_stream_query_dml_yields_zero_batches(cluster_connection, query_table):
+def test_qdbpd_stream_query_dml_yields_zero_batches(qdbd_connection, table):
     query = 'INSERT INTO "{}" ($timestamp, "{}") VALUES (NOW(), 1.0)'.format(
-        query_table.get_name(), tslib._double_col_name(query_table)
+        table.get_name(), tslib._double_col_name(table)
     )
 
-    assert list(qdbpd.stream_query(cluster_connection, query)) == []
+    assert list(qdbpd.stream_query(qdbd_connection, query)) == []
 
 
 ##
@@ -636,33 +643,34 @@ def test_qdbpd_stream_query_dml_yields_zero_batches(cluster_connection, query_ta
 # Contract: __exit__ runs close() regardless of how the block is left, so a
 # break releases the C result at the with-block boundary. Batches already
 # yielded retain their buffers and stay valid after release.
+@conftest.override_cluster_endpoints()
 def test_stream_query_break_releases_reader(
-    cluster_connection, native_connection, query_table, intervals
+    qdbd_connection, native_connection, table, intervals
 ):
-    batch_size, row_count = _batch_size_and_row_count(cluster_connection)
+    batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
     qlib._insert_points(
         "double",
         native_connection,
-        query_table,
+        table,
         intervals=intervals,
         points=row_count,
     )
-    column_name = qlib._column_name(query_table, "double")
-    query = _select_column_query(query_table, column_name)
+    column_name = qlib._column_name(table, "double")
+    query = _select_column_query(table, column_name)
 
     kept = None
-    with cluster_connection.stream_query(query, batch_size=batch_size) as stream:
+    with qdbd_connection.stream_query(query, batch_size=batch_size) as stream:
         for batch in stream:
             kept = batch[column_name]
             break
 
-    if isinstance(cluster_connection, quasardb.quasardb.Cluster):
+    if isinstance(qdbd_connection, quasardb.quasardb.Cluster):
         with pytest.raises(quasardb.UninitializedError):
             list(stream)
 
     assert isinstance(kept, ma.MaskedArray)
     assert len(kept) > 0
-    if isinstance(cluster_connection, quasardb.quasardb.Cluster):
+    if isinstance(qdbd_connection, quasardb.quasardb.Cluster):
         assert len(kept) == batch_size
     assert np.isfinite(kept.sum())
 
@@ -687,27 +695,28 @@ class _RecordingConnection:
 # Contract: a break alone does not close a generator; gen.close() raises
 # GeneratorExit at the suspended yield inside the generator's with-block,
 # which runs the reader's __exit__ and releases the C result.
+@conftest.override_cluster_endpoints()
 def test_qdbnp_stream_query_generator_close_releases_reader(
-    cluster_connection, native_connection, query_table, intervals
+    qdbd_connection, native_connection, table, intervals
 ):
-    batch_size, row_count = _batch_size_and_row_count(cluster_connection)
+    batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
     qlib._insert_points(
         "double",
         native_connection,
-        query_table,
+        table,
         intervals=intervals,
         points=row_count,
     )
-    column_name = qlib._column_name(query_table, "double")
-    query = _select_column_query(query_table, column_name)
+    column_name = qlib._column_name(table, "double")
+    query = _select_column_query(table, column_name)
 
-    shim = _RecordingConnection(cluster_connection)
+    shim = _RecordingConnection(qdbd_connection)
     gen = qdbnp.stream_query(shim, query, batch_size=batch_size)
     next(gen)
     assert not shim.exited
     gen.close()
 
     assert shim.exited
-    if isinstance(cluster_connection, quasardb.quasardb.Cluster):
+    if isinstance(qdbd_connection, quasardb.quasardb.Cluster):
         with pytest.raises(quasardb.UninitializedError):
             list(shim.reader)

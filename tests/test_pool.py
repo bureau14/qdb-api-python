@@ -1,9 +1,11 @@
 import re
 import pytest
+import conftest
 import quasardb
 import quasardb.pool as pool
 
 
+@conftest.override_cluster_endpoints()
 def test_can_create_pool(cluster_settings):
     # Basic test whether whether we can create a new pool
 
@@ -11,6 +13,7 @@ def test_can_create_pool(cluster_settings):
         pass
 
 
+@conftest.override_cluster_endpoints()
 def test_can_acquire_connection(cluster_settings):
     # Basic test whether whether we can acquire a new connection
 
@@ -19,6 +22,7 @@ def test_can_acquire_connection(cluster_settings):
             pass
 
 
+@conftest.override_cluster_endpoints()
 def test_releases_connection_in_with_block(cluster_settings):
     # Tests whether pool.release() is invoked with a connection after a `with` block,
     # rather than actually closing a connection
@@ -33,6 +37,7 @@ def test_releases_connection_in_with_block(cluster_settings):
         assert the_conn.is_open() is True
 
 
+@conftest.override_cluster_endpoints()
 def test_cleans_connections_after_pool_close(cluster_settings):
     # Verifies whether a pool cleans up all connections after it is closed
 

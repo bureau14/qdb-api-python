@@ -132,8 +132,9 @@ cases. pytest runs with `-s -x` (stop at first failure) and
 
 Key fixtures:
 
-- `native_connection` for setup on the matching backend, `cluster_connection` for the six
-  native/REST variants, and `rest_connection` for the four HTTP(S) variants
+- `qdbd_connection` defaults to native/insecure. Decorate read tests with
+  `@conftest.override_cluster_endpoints()` for the six native/REST endpoints. Use
+  `native_connection` for writes on the matching backend.
 - `table`: fresh 6-column table (`the_double`, `the_blob`, `the_string`,
   `the_int64`, `the_ts`, `the_symbol`), random name per test
 - `gen_cdtype` / `gen_array` / `gen_df`: (ColumnType, np.dtype, data)

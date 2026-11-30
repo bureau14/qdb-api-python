@@ -48,9 +48,21 @@ def _qdbd_settings():
     }
 
 
-@pytest.fixture(scope="module", params=["insecure", "secure"])
-def qdbd_security(request):
-    return request.param
+def override_cluster_endpoints(
+    transports=("native", "rest-http", "rest-https"), security=("insecure", "secure")
+):
+    """Run an opted-in test on the selected transports and backends."""
+    endpoints = [
+        (transport, backend) for transport in transports for backend in security
+    ]
+    return pytest.mark.parametrize(
+        "endpoint", endpoints, ids=["-".join(pair) for pair in endpoints], indirect=True
+    )
+
+
+@pytest.fixture(scope="module")
+def endpoint(request):
+    return getattr(request, "param", ("native", "insecure"))
 
 
 def _cluster_settings(transport, qdbd_security, qdbd_settings):
@@ -75,20 +87,17 @@ def _cluster_settings(transport, qdbd_security, qdbd_settings):
     return connection
 
 
-@pytest.fixture(scope="module", params=["native", "rest-http", "rest-https"])
-def cluster_settings(request, qdbd_security, qdbd_settings):
-    return _cluster_settings(request.param, qdbd_security, qdbd_settings)
-
-
-@pytest.fixture(scope="module", params=["rest-http", "rest-https"])
-def rest_cluster_settings(request, qdbd_security, qdbd_settings):
-    return _cluster_settings(request.param, qdbd_security, qdbd_settings)
+@pytest.fixture(scope="module")
+def cluster_settings(endpoint, qdbd_settings):
+    transport, security = endpoint
+    return _cluster_settings(transport, security, qdbd_settings)
 
 
 @pytest.fixture(scope="module")
-def native_connection(qdbd_security, qdbd_settings):
-    # Query setup writes to the same qdbd that serves the selected endpoint.
-    settings = _cluster_settings("native", qdbd_security, qdbd_settings)
+def native_connection(endpoint, qdbd_settings):
+    # Seed and purge the backend that serves the selected read endpoint.
+    _, security = endpoint
+    settings = _cluster_settings("native", security, qdbd_settings)
     with quasardb.Cluster(**settings) as conn:
         conn.purge_all(datetime.timedelta(minutes=1))
         yield conn
@@ -109,14 +118,7 @@ def create_qdbd_connection(settings, purge=False):
 
 
 @pytest.fixture(scope="module")
-def native_insecure_cluster(qdbd_settings):
-    conn = create_qdbd_connection(qdbd_settings, purge=True)
-    yield conn
-    conn.close()
-
-
-@pytest.fixture(scope="module")
-def native_secure_cluster(qdbd_settings):
+def qdbd_secure_connection(qdbd_settings):
     settings = _cluster_settings("native", "secure", qdbd_settings)
     with quasardb.Cluster(**settings) as conn:
         conn.purge_all(datetime.timedelta(minutes=1))
@@ -124,9 +126,13 @@ def native_secure_cluster(qdbd_settings):
 
 
 @pytest.fixture(scope="module")
-def qdbd_connection(native_insecure_cluster):
-    # Older native-only modules still request this fixture by its original name.
-    return native_insecure_cluster
+def qdbd_connection(endpoint, native_connection, cluster_settings):
+    transport, _ = endpoint
+    if transport == "native":
+        yield native_connection
+    else:
+        with quasardb.Cluster(**cluster_settings) as conn:
+            yield conn
 
 
 @pytest.fixture(params=["secure", "insecure"])
@@ -227,28 +233,28 @@ def random_timestamp(datetime_now_tz):
 
 
 @pytest.fixture
-def blob_entry(native_insecure_cluster, entry_name):
-    return native_insecure_cluster.blob(entry_name)
+def blob_entry(qdbd_connection, entry_name):
+    return qdbd_connection.blob(entry_name)
 
 
 @pytest.fixture
-def string_entry(native_insecure_cluster, entry_name):
-    return native_insecure_cluster.string(entry_name)
+def string_entry(qdbd_connection, entry_name):
+    return qdbd_connection.string(entry_name)
 
 
 @pytest.fixture
-def integer_entry(native_insecure_cluster, entry_name):
-    return native_insecure_cluster.integer(entry_name)
+def integer_entry(qdbd_connection, entry_name):
+    return qdbd_connection.integer(entry_name)
 
 
 @pytest.fixture
-def double_entry(native_insecure_cluster, entry_name):
-    return native_insecure_cluster.double(entry_name)
+def double_entry(qdbd_connection, entry_name):
+    return qdbd_connection.double(entry_name)
 
 
 @pytest.fixture
-def timestamp_entry(native_insecure_cluster, entry_name):
-    return native_insecure_cluster.timestamp(entry_name)
+def timestamp_entry(qdbd_connection, entry_name):
+    return qdbd_connection.timestamp(entry_name)
 
 
 @pytest.fixture
@@ -272,18 +278,13 @@ def _create_table(c, table_name):
 
 
 @pytest.fixture
-def table(native_insecure_cluster, entry_name):
-    return _create_table(native_insecure_cluster, entry_name)
-
-
-@pytest.fixture
-def query_table(native_connection, entry_name):
+def table(native_connection, entry_name):
     return _create_table(native_connection, entry_name)
 
 
 @pytest.fixture
-def secure_table(native_secure_cluster, entry_name):
-    return _create_table(native_secure_cluster, entry_name)
+def secure_table(qdbd_secure_connection, entry_name):
+    return _create_table(qdbd_secure_connection, entry_name)
 
 
 @pytest.fixture
@@ -742,21 +743,14 @@ def gen_arrays(gen_cdtype, sparsify, row_count):
 
 
 def _array_with_index_and_table(
-    native_connection,
-    table_name,
-    column_name,
-    ctype,
-    dtype,
-    data,
-    start_date,
-    row_count,
+    qdbd_connection, table_name, column_name, ctype, dtype, data, start_date, row_count
 ):
 
     index = pd.Index(
         pd.date_range(start_date, periods=row_count, freq="s"), name="$timestamp"
     ).to_numpy(dtype=np.dtype("datetime64[ns]"))
 
-    table = native_connection.table(table_name)
+    table = qdbd_connection.table(table_name)
 
     columns = [quasardb.ColumnInfo(ctype, column_name)]
     table.create(columns)
@@ -765,12 +759,12 @@ def _array_with_index_and_table(
 
 @pytest.fixture
 def array_with_index_and_table(
-    native_insecure_cluster, table_name, column_name, gen_array, start_date, row_count
+    native_connection, table_name, column_name, gen_array, start_date, row_count
 ):
     (ctype, dtype, array) = gen_array
 
     return _array_with_index_and_table(
-        native_insecure_cluster,
+        native_connection,
         table_name,
         column_name,
         ctype,
@@ -783,12 +777,12 @@ def array_with_index_and_table(
 
 @pytest.fixture
 def arrays_with_index_and_table(
-    native_insecure_cluster, table_name, column_name, gen_arrays, start_date, row_count
+    qdbd_connection, table_name, column_name, gen_arrays, start_date, row_count
 ):
     (ctype, dtype, arrays) = gen_arrays
 
     return _array_with_index_and_table(
-        native_insecure_cluster,
+        qdbd_connection,
         table_name,
         column_name,
         ctype,
@@ -850,10 +844,10 @@ def gen_series(gen_array, gen_index):
 
 
 @pytest.fixture
-def series_with_table(native_insecure_cluster, table_name, column_name, gen_series):
+def series_with_table(qdbd_connection, table_name, column_name, gen_series):
     (ctype, dtype, series) = gen_series
 
-    table = native_insecure_cluster.table(table_name)
+    table = qdbd_connection.table(table_name)
 
     columns = [quasardb.ColumnInfo(ctype, column_name)]
     table.create(columns)
@@ -882,10 +876,10 @@ def gen_df(gen_array, gen_index, column_name):
 
 
 @pytest.fixture
-def df_with_table(native_insecure_cluster, table_name, column_name, gen_df):
+def df_with_table(native_connection, table_name, column_name, gen_df):
     (ctype, dtype, df) = gen_df
 
-    table = native_insecure_cluster.table(table_name)
+    table = native_connection.table(table_name)
 
     columns = [quasardb.ColumnInfo(ctype, column_name)]
     table.create(columns)
@@ -893,9 +887,7 @@ def df_with_table(native_insecure_cluster, table_name, column_name, gen_df):
 
 
 @pytest.fixture
-def dfs_with_tables(
-    native_insecure_cluster, table_name, column_name, df_count, gen_df_fn
-):
+def dfs_with_tables(qdbd_connection, table_name, column_name, df_count, gen_df_fn):
 
     ret = []
 
@@ -904,7 +896,7 @@ def dfs_with_tables(
 
         (ctype, dtype, df) = gen_df_fn()
 
-        table = native_insecure_cluster.table(table_name_)
+        table = qdbd_connection.table(table_name_)
         columns = [quasardb.ColumnInfo(ctype, column_name)]
         table.create(columns)
 
@@ -1032,8 +1024,8 @@ def column_info(column_name, column_type, symbol_table_name):
 
 
 @pytest.fixture
-def table_1col(native_insecure_cluster, table_name, column_info):
-    t = native_insecure_cluster.ts(table_name)
+def table_1col(qdbd_connection, table_name, column_info):
+    t = qdbd_connection.ts(table_name)
     t.create([column_info])
     return t
 
@@ -1090,12 +1082,6 @@ def mock_failure_options(mock_failure_count):
 
 
 @pytest.fixture
-def cluster_connection(cluster_settings):
+def rest_connection(cluster_settings):
     with quasardb.Cluster(**cluster_settings) as conn:
-        yield conn
-
-
-@pytest.fixture
-def rest_connection(rest_cluster_settings):
-    with quasardb.Cluster(**rest_cluster_settings) as conn:
         yield conn

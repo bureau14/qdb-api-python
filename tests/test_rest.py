@@ -5,6 +5,7 @@ import json
 import httpx
 import numpy as np
 import pytest
+import conftest
 import quasardb
 
 
@@ -28,23 +29,24 @@ def _answer(conn):
         return list(stream)[0]["answer"].tolist()
 
 
+@conftest.override_cluster_endpoints()
 def test_cluster_selects_transport_by_uri_and_matches_direct_connection(
-    cluster_connection, cluster_settings
+    qdbd_connection, cluster_settings
 ):
     settings = cluster_settings.copy()
     uri = settings.pop("uri")
     expected_type = (
         quasardb.RestCluster if uri.startswith("http") else quasardb.quasardb.Cluster
     )
-    assert isinstance(cluster_connection, expected_type)
+    assert isinstance(qdbd_connection, expected_type)
     if uri.startswith("http"):
-        assert not hasattr(cluster_connection, "table")
-    assert isinstance(cluster_connection, quasardb.Cluster) == (
+        assert not hasattr(qdbd_connection, "table")
+    assert isinstance(qdbd_connection, quasardb.Cluster) == (
         expected_type is quasardb.quasardb.Cluster
     )
-    assert _answer(cluster_connection) == [42]
+    assert _answer(qdbd_connection) == [42]
     with quasardb.Cluster(uri, **settings) as positional_connection:
-        assert type(positional_connection) is type(cluster_connection)
+        assert type(positional_connection) is type(qdbd_connection)
     with expected_type(uri, **settings) as conn:
         assert conn.uri() == uri
         assert _answer(conn) == [42]
@@ -57,6 +59,7 @@ def test_native_rejects_rest_option(qdbd_settings):
         quasardb.Cluster(qdbd_settings["uri"]["insecure"], verify=True)
 
 
+@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
 def test_query_refreshes_token_and_retries_login(rest_connection):
     conn = rest_connection
     # A rejected access token triggers a refresh and retries the query.
@@ -86,9 +89,11 @@ def test_encryption_requires_https(constructor):
         getattr(quasardb, constructor)("http://127.0.0.1", enable_encryption=True)
 
 
-@pytest.mark.parametrize("qdbd_security", ["secure"], indirect=True)
-def test_credentials_file(rest_cluster_settings, tmp_path):
-    settings = rest_cluster_settings
+@conftest.override_cluster_endpoints(
+    transports=("rest-http", "rest-https"), security=("secure",)
+)
+def test_credentials_file(cluster_settings, tmp_path):
+    settings = cluster_settings
     credentials = tmp_path / "user.json"
     credentials.write_text(
         json.dumps(
@@ -141,18 +146,21 @@ def test_malformed_credentials_file(tmp_path, contents):
         quasardb.RestCluster("http://127.0.0.1", user_security_file=str(credentials))
 
 
+@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
 def test_invalid_query(rest_connection):
     with pytest.raises(quasardb.InvalidQueryError, match="400"):
         with rest_connection.stream_query("THIS IS NOT SQL"):
             pass
 
 
+@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
 def test_connection_reusable_after_stream_exit(rest_connection):
     with rest_connection.stream_query("SELECT 42 AS answer") as batches:
         next(batches)
     assert _answer(rest_connection) == [42]
 
 
+@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
 def test_closed_connection_rejects_query(rest_connection):
     rest_connection.close()
     stream = rest_connection.stream_query("SELECT 1")
@@ -161,6 +169,7 @@ def test_closed_connection_rejects_query(rest_connection):
             pass
 
 
+@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
 @pytest.mark.parametrize(
     "query,kind",
     [
