@@ -81,8 +81,7 @@ The instructions below have been verified to work on:
 
 ### QuasarDB tarball extraction
 
-Extract the C API, server, utilities, and REST archives into `qdb/`. The REST
-archive places the executable in `qdb/bin/`.
+Extract the C API, server, utilities, and REST archives into `qdb/`.
 
 ```
 mkdir -p qdb
