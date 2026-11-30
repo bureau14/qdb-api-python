@@ -315,7 +315,7 @@ class RestCluster:
         """
         if not self.is_open():
             raise InvalidHandleError("REST connection is closed")
-        if not isinstance(batch_size, int) or isinstance(batch_size, bool):
+        if not isinstance(batch_size, int):
             raise TypeError("batch_size must be an integer")
         if batch_size <= 0:
             raise InvalidArgumentError("REST batch_size must be positive")
