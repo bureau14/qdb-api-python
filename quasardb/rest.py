@@ -111,34 +111,23 @@ def _credentials(
     return {"username": user_name, "secret_key": user_private_key}
 
 
-def _rest_base_url(uri: str, enable_encryption: bool) -> httpx.URL:
-    if not isinstance(uri, str):
-        raise TypeError("uri must be a string")
+def _rest_base_url(uri: str, enable_encryption: bool) -> str:
     try:
         endpoint = urlsplit(uri)
-        # Accessing port validates its numeric value before opening the pool.
+        # urlsplit validates the port only when it is accessed.
         _ = endpoint.port
-        if (
-            endpoint.scheme not in ("http", "https")
-            or not endpoint.hostname
-            or endpoint.username is not None
-            or endpoint.password is not None
-            or endpoint.query
-            or endpoint.fragment
-        ):
-            raise ValueError
     except ValueError:
+        raise InvalidArgumentError("Invalid REST endpoint") from None
+
+    if endpoint.scheme not in ("http", "https") or not endpoint.hostname:
+        raise InvalidArgumentError("REST endpoint requires an HTTP(S) URI with a host")
+    if endpoint.username is not None or endpoint.query or endpoint.fragment:
         raise InvalidArgumentError(
-            "Expected an HTTP(S) URI without credentials or query"
-        ) from None
+            "REST endpoint cannot contain credentials, a query, or a fragment"
+        )
     if enable_encryption and endpoint.scheme != "https":
         raise InvalidArgumentError("enable_encryption=True requires an HTTPS URI")
-    try:
-        return httpx.URL(
-            endpoint._replace(path=endpoint.path.rstrip("/") + "/api/v2/").geturl()
-        )
-    except (httpx.InvalidURL, UnicodeError):
-        raise InvalidArgumentError("Invalid REST endpoint") from None
+    return endpoint._replace(path=endpoint.path.rstrip("/") + "/api/v2/").geturl()
 
 
 class RestCluster:
@@ -159,8 +148,6 @@ class RestCluster:
         verify: bool = True,
     ) -> None:
         base_url = _rest_base_url(uri, enable_encryption)
-        if not isinstance(timeout, datetime.timedelta):
-            raise TypeError("timeout must be a datetime.timedelta")
         seconds = timeout.total_seconds()
         if seconds <= 0:
             raise InvalidArgumentError("timeout must be positive")
@@ -168,15 +155,13 @@ class RestCluster:
             user_name, user_private_key, user_security_file
         )
         self._uri = uri
-        if not isinstance(verify, bool):
-            raise TypeError("verify must be a bool")
         self._client = httpx.Client(
             base_url=base_url,
             timeout=seconds,
             trust_env=False,
             verify=(
                 ssl.create_default_context()
-                if verify and base_url.scheme == "https"
+                if verify and base_url.startswith("https://")
                 else verify
             ),
             headers={"Accept-Encoding": "identity"},
@@ -190,8 +175,8 @@ class RestCluster:
             raise
         logger.debug(
             "REST connection opened host=%s tls=%s",
-            base_url.host,
-            base_url.scheme == "https",
+            self._client.base_url.host,
+            self._client.base_url.scheme == "https",
         )
 
     def _raise_http_error(
@@ -238,21 +223,17 @@ class RestCluster:
         try:
             tokens = response.json()
             access, renewal = tokens["access_token"], tokens["refresh_token"]
-            if (
-                isinstance(access, str)
-                and access
-                and isinstance(renewal, str)
-                and renewal
-            ):
-                self._access_token, self._refresh_token = access, renewal
-                return
-        except (ValueError, KeyError, TypeError):
-            # Decoder exceptions can retain the response containing both tokens.
-            pass
-        raise Error("Unable to read REST authentication response")
+        except (ValueError, TypeError, KeyError):
+            # Decoder exceptions may retain a response body containing tokens.
+            access = renewal = None
+        if not (
+            isinstance(access, str) and access and isinstance(renewal, str) and renewal
+        ):
+            raise Error("Unable to read REST authentication response")
+        self._access_token, self._refresh_token = access, renewal
 
     @contextmanager
-    def _post_query(self, query: str) -> Iterator[httpx.Response]:
+    def _post_query(self, query: str, batch_size: int) -> Iterator[httpx.Response]:
         """Close the first unauthorized response before refreshing and retrying once."""
         body = query.encode("utf-8")
         for attempt in range(2):
@@ -262,7 +243,11 @@ class RestCluster:
                 "Authorization": "Bearer " + self._access_token,
             }
             with self._client.stream(
-                "POST", "query", content=body, headers=headers
+                "POST",
+                "query",
+                params={"batch_size": batch_size},
+                content=body,
+                headers=headers,
             ) as response:
                 if response.status_code == 200:
                     yield response
@@ -300,12 +285,16 @@ class RestCluster:
 
     @contextmanager
     def stream_query(
-        self, query: str, *, batch_size: int = 0
+        self, query: str, *, batch_size: int = 2048
     ) -> Iterator[Iterator[Dict[str, MaskedArrayAny]]]:
         """Enter the reader in a with block and iterate over nonempty server batches.
 
         Consume batches inside the with-block, which owns the HTTP response and
         Arrow reader. Yielded arrays remain valid after the block exits.
+
+        batch_size limits each Arrow batch to at most that many rows. It defaults
+        to 2048 and accepts integers from 2048 through 65536. Any batch may be
+        shorter than the requested size.
 
         Arrow validity determines the mask. Valid NaN and INT64_MIN values are
         unmasked, and typed all-null columns retain their Arrow-derived dtype.
@@ -314,7 +303,11 @@ class RestCluster:
         """
         if not self.is_open():
             raise InvalidHandleError("REST connection is closed")
-        with self._post_query(query) as response:
+        if not isinstance(batch_size, int):
+            raise TypeError("batch_size must be an integer")
+        if not 2048 <= batch_size <= 65536:
+            raise InvalidArgumentError("REST batch_size must be between 2048 and 65536")
+        with self._post_query(query, batch_size) as response:
             chunks = response.iter_raw()
             source = io.BufferedReader(_ArrowInput(chunks))
             with source, pa.ipc.open_stream(source) as reader:

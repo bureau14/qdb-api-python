@@ -24,7 +24,7 @@ def test_invalid_uri(constructor, uri):
 
 
 def _answer(conn):
-    with conn.stream_query("SELECT 42 AS answer", batch_size=1) as stream:
+    with conn.stream_query("SELECT 42 AS answer") as stream:
         return list(stream)[0]["answer"].tolist()
 
 
