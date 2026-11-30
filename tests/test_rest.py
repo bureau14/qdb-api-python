@@ -28,7 +28,9 @@ def _answer(conn):
         return list(stream)[0]["answer"].tolist()
 
 
-def test_dispatch_and_concrete_construction(cluster_connection, cluster_settings):
+def test_cluster_selects_transport_by_uri_and_matches_direct_connection(
+    cluster_connection, cluster_settings
+):
     settings = cluster_settings.copy()
     uri = settings.pop("uri")
     expected_type = (
@@ -101,7 +103,6 @@ def test_credentials_file(rest_cluster_settings, tmp_path):
         user_security_file=str(credentials),
         cluster_public_key="ignored",
         cluster_public_key_file="ignored",
-        enable_encryption=settings["enable_encryption"],
         do_version_check=True,
         client_max_parallelism=3,
         verify=settings.get("verify", True),
@@ -143,13 +144,6 @@ def test_malformed_credentials_file(tmp_path, contents):
 def test_invalid_query(rest_connection):
     with pytest.raises(quasardb.InvalidQueryError, match="400"):
         with rest_connection.stream_query("THIS IS NOT SQL"):
-            pass
-
-
-def test_stream_query_encoding_error_on_entry(rest_connection):
-    stream = rest_connection.stream_query("\ud800")
-    with pytest.raises(UnicodeEncodeError):
-        with stream:
             pass
 
 

@@ -46,8 +46,6 @@ from quasardb.quasardb import (
 )
 
 class Cluster(quasardb.Cluster):
-    # A str annotation cannot distinguish URI schemes. An isinstance check
-    # narrows the result for callers that use native-only methods.
     def __new__(  # type: ignore[misc]
         cls,
         uri: str,

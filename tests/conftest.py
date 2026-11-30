@@ -56,13 +56,11 @@ def qdbd_security(request):
 def _cluster_settings(transport, qdbd_security, qdbd_settings):
     connection = {"uri": qdbd_settings["uri"][qdbd_security]}
     if qdbd_security == "secure":
-        for key in (
-            "user_name",
-            "user_private_key",
-            "cluster_public_key",
-            "enable_encryption",
-        ):
-            connection[key] = qdbd_settings["security"][key]
+        security = qdbd_settings["security"]
+        for key in ("user_name", "user_private_key", "cluster_public_key"):
+            connection[key] = security[key]
+        if transport == "native":
+            connection["enable_encryption"] = security["enable_encryption"]
     if transport != "native":
         endpoints = {
             ("rest-http", "insecure"): "http://127.0.0.1:40080",
@@ -71,8 +69,6 @@ def _cluster_settings(transport, qdbd_security, qdbd_settings):
             ("rest-https", "secure"): "https://127.0.0.1:40444",
         }
         connection["uri"] = endpoints[transport, qdbd_security]
-        # HTTPS secures the REST connection independently of the qdbd backend.
-        connection["enable_encryption"] = connection["uri"].startswith("https://")
     if connection["uri"].startswith("https://"):
         # The test servers generate self-signed certificates.
         connection["verify"] = False

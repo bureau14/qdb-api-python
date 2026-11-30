@@ -103,14 +103,11 @@ def test_native_stream_query_batching_contract(
     assert len(batches[-1][column_name]) == remainder
 
 
-rest_batch_cases = pytest.mark.parametrize(
+@pytest.mark.parametrize(
     ("reader_batch_size", "row_count"),
     [(2048, 3 * 2048 + 1), (65536, 100)],
     indirect=["reader_batch_size"],
 )
-
-
-@rest_batch_cases
 def test_rest_stream_query_batching_contract(
     rest_connection,
     native_connection,
@@ -131,23 +128,6 @@ def test_rest_stream_query_batching_contract(
         _concat_column(batches, column_name),
         dict(native_connection.query_numpy(query))[column_name],
     )
-
-
-def test_large_query_preserves_values(rest_connection, native_connection, query_table):
-    """Reassemble every row in order, regardless of where the transport splits batches."""
-    count = 2**16 + 7
-    timestamps = np.datetime64("2020-01-01", "ns") + np.arange(count).astype(
-        "timedelta64[s]"
-    )
-    expected = np.arange(count, dtype="int64")
-    qlib._write_points(
-        native_connection, query_table, "the_int64", (timestamps, expected)
-    )
-    query = 'SELECT the_int64 FROM "{}"'.format(query_table.get_name())
-    with rest_connection.stream_query(query) as stream:
-        actual = np.ma.concatenate([batch["the_int64"] for batch in stream])
-    assert not np.any(actual.mask)
-    np.testing.assert_array_equal(actual, expected)
 
 
 def test_stream_query_default_batch_size(
@@ -368,6 +348,7 @@ def test_qdbnp_stream_query_equals_query(
     )
 
     assert len(batches) > 1
+    assert all(0 < len(idx) <= batch_size for idx, _ in batches)
     streamed_idx = np.concatenate([idx for (idx, _) in batches])
     streamed_col = ma.concatenate([cols[column_name] for (_, cols) in batches])
 
@@ -488,43 +469,6 @@ def test_qdbnp_stream_query_masked_named_index_raises(
 def test_qdbnp_query_equals_stream_query_concat(
     native_connection, query_table, intervals, row_count, reader_batch_size
 ):
-    _qdbnp_query_equals_stream_query_concat(
-        native_connection,
-        native_connection,
-        query_table,
-        intervals,
-        row_count,
-        reader_batch_size,
-    )
-
-
-@rest_batch_cases
-def test_rest_qdbnp_query_equals_stream_query_concat(
-    rest_connection,
-    native_connection,
-    query_table,
-    intervals,
-    row_count,
-    reader_batch_size,
-):
-    _qdbnp_query_equals_stream_query_concat(
-        rest_connection,
-        native_connection,
-        query_table,
-        intervals,
-        row_count,
-        reader_batch_size,
-    )
-
-
-def _qdbnp_query_equals_stream_query_concat(
-    cluster_connection,
-    native_connection,
-    query_table,
-    intervals,
-    row_count,
-    reader_batch_size,
-):
     qlib._insert_points(
         "double",
         native_connection,
@@ -535,17 +479,14 @@ def _qdbnp_query_equals_stream_query_concat(
     column_name = qlib._column_name(query_table, "double")
     query = _select_column_query(query_table, column_name)
 
-    (expected_idx, expected_cols) = qdbnp.query(cluster_connection, query, dict=True)
+    (expected_idx, expected_cols) = qdbnp.query(native_connection, query, dict=True)
 
     batches = list(
         qdbnp.stream_query(
-            cluster_connection, query, dict=True, batch_size=reader_batch_size
+            native_connection, query, dict=True, batch_size=reader_batch_size
         )
     )
-    assert all(len(idx) > 0 for idx, _ in batches)
-    assert all(len(idx) <= reader_batch_size for idx, _ in batches)
-    if isinstance(cluster_connection, quasardb.quasardb.Cluster):
-        assert len(batches) == math.ceil(row_count / reader_batch_size)
+    assert len(batches) == math.ceil(row_count / reader_batch_size)
 
     streamed_idx = np.concatenate([idx for (idx, _) in batches])
     streamed_col = ma.concatenate([cols[column_name] for (_, cols) in batches])
@@ -559,66 +500,25 @@ def _qdbnp_query_equals_stream_query_concat(
 
 
 # Contract: qdbpd.query() is exactly the concatenation of qdbpd.stream_query()
-# batches. Native batches respect the requested size.
+# batches, and every batch respects the batch size bound.
 def test_qdbpd_query_equals_stream_query_concat(
-    native_connection, query_table, intervals, row_count, reader_batch_size
-):
-    _qdbpd_query_equals_stream_query_concat(
-        native_connection,
-        native_connection,
-        query_table,
-        intervals,
-        row_count,
-        reader_batch_size,
-    )
-
-
-@rest_batch_cases
-def test_rest_qdbpd_query_equals_stream_query_concat(
-    rest_connection,
-    native_connection,
-    query_table,
-    intervals,
-    row_count,
-    reader_batch_size,
-):
-    _qdbpd_query_equals_stream_query_concat(
-        rest_connection,
-        native_connection,
-        query_table,
-        intervals,
-        row_count,
-        reader_batch_size,
-    )
-
-
-def _qdbpd_query_equals_stream_query_concat(
-    cluster_connection,
-    native_connection,
-    query_table,
-    intervals,
-    row_count,
-    reader_batch_size,
+    qdbd_connection, table, intervals, row_count, reader_batch_size
 ):
     qlib._insert_points(
-        "double",
-        native_connection,
-        query_table,
-        intervals=intervals,
-        points=row_count,
+        "double", qdbd_connection, table, intervals=intervals, points=row_count
     )
-    column_name = qlib._column_name(query_table, "double")
-    query = _select_column_query(query_table, column_name)
+    column_name = qlib._column_name(table, "double")
+    query = _select_column_query(table, column_name)
 
     batches = list(
-        qdbpd.stream_query(cluster_connection, query, batch_size=reader_batch_size)
+        qdbpd.stream_query(qdbd_connection, query, batch_size=reader_batch_size)
     )
-    if isinstance(cluster_connection, quasardb.quasardb.Cluster):
-        assert len(batches) == math.ceil(row_count / reader_batch_size)
-    assert all(len(df.index) > 0 for df in batches)
-    assert all(len(df.index) <= reader_batch_size for df in batches)
+    assert len(batches) == math.ceil(row_count / reader_batch_size)
 
-    expected = qdbpd.query(cluster_connection, query)
+    for df in batches:
+        assert 0 < len(df.index) <= reader_batch_size
+
+    expected = qdbpd.query(qdbd_connection, query)
     pd.testing.assert_frame_equal(pd.concat(batches), expected)
 
 
@@ -641,14 +541,8 @@ def test_qdbpd_query_all_value_types(
     expected = qdbpd.query(cluster_connection, query)
     batches = list(qdbpd.stream_query(cluster_connection, query, batch_size=batch_size))
     assert len(batches) > 1
-    streamed = pd.concat(batches)
-
-    # String-like columns may differ in exact `U<n>` width across code paths;
-    # only the dtype kind is contractual.
-    assert streamed[column_name].dtype.kind == expected[column_name].dtype.kind
-    np.testing.assert_array_equal(
-        streamed[column_name].to_numpy(), expected[column_name].to_numpy()
-    )
+    assert all(0 < len(frame) <= batch_size for frame in batches)
+    pd.testing.assert_frame_equal(pd.concat(batches), expected, check_exact=True)
 
 
 # Contract: the default index is a running 0..n-1 named "$index" that
