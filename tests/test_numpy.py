@@ -617,44 +617,44 @@ def test_stream_arrays_reads_batched_results(native_insecure_cluster, table):
 
 @pytest.fixture
 def query_array(
-    native_cluster, table_name, column_name, gen_array, start_date, row_count
+    native_connection, table_name, column_name, gen_array, start_date, row_count
 ):
     return conftest._array_with_index_and_table(
-        native_cluster, table_name, column_name, *gen_array, start_date, row_count
+        native_connection, table_name, column_name, *gen_array, start_date, row_count
     )
 
 
 @pytest.fixture
-def populated_query_array(query_array, native_cluster):
+def populated_query_array(query_array, native_connection):
     _, _, data, index, table = query_array
 
     col = table.column_id_by_index(0)
-    qdbnp.write_arrays([data], native_cluster, table, index=index)
+    qdbnp.write_arrays([data], native_connection, table, index=index)
     q = 'SELECT $timestamp, {} FROM "{}"'.format(col, table.get_name())
 
     return (data, index, col, q)
 
 
-def test_query_valid_results(cluster, populated_query_array):
+def test_query_valid_results(cluster_connection, populated_query_array):
     (data, index, col, q) = populated_query_array
 
-    (idx, res) = qdbnp.query(cluster, q, index="$timestamp")
+    (idx, res) = qdbnp.query(cluster_connection, q, index="$timestamp")
     assert_indexed_arrays_equal((index, data), (idx, res[0]))
 
 
-def test_query_unknown_index(cluster, populated_query_array):
+def test_query_unknown_index(cluster_connection, populated_query_array):
     (data, index, col, q) = populated_query_array
 
     with pytest.raises(KeyError):
-        qdbnp.query(cluster, q, index="fooasbsdaog")
+        qdbnp.query(cluster_connection, q, index="fooasbsdaog")
 
 
-def test_query_iota_index(cluster, populated_query_array):
+def test_query_iota_index(cluster_connection, populated_query_array):
     (data, index, col, q) = populated_query_array
 
     # Simple test which just ensures when no explicit index is provided,
     # we get numbered "iota"-range back instead.
-    (idx, res) = qdbnp.query(cluster, q)
+    (idx, res) = qdbnp.query(cluster_connection, q)
 
     # A range of 1,2,3,4 etc will have a diff of exactly 1 for each item
     idx_ = np.diff(idx)
@@ -662,19 +662,19 @@ def test_query_iota_index(cluster, populated_query_array):
 
 
 @conftest.override_sparsify("partial")
-def test_query_masked_index(cluster, populated_query_array):
+def test_query_masked_index(cluster_connection, populated_query_array):
     (data, index, col, q) = populated_query_array
 
     with pytest.raises(ValueError):
         # We know we always have a partially masked array
-        qdbnp.query(cluster, q, index=col)
+        qdbnp.query(cluster_connection, q, index=col)
 
 
-def test_query_empty_result(cluster, query_array):
+def test_query_empty_result(cluster_connection, query_array):
     (ctype, dtype, data, index, table) = query_array
 
     q = 'SELECT * FROM "{}"'.format(table.get_name())
-    (idx, res) = qdbnp.query(cluster, q)
+    (idx, res) = qdbnp.query(cluster_connection, q)
 
     assert len(idx) == 0
     assert len(res) == len(idx)
@@ -682,7 +682,7 @@ def test_query_empty_result(cluster, query_array):
 
 @conftest.override_sparsify("none")
 @conftest.override_cdtypes([np.dtype("int64"), np.dtype("float64")])
-def test_query_insert(cluster, query_array):
+def test_query_insert(cluster_connection, query_array):
     (ctype, dtype, data, index, table) = query_array
 
     col = table.column_id_by_index(0)
@@ -691,7 +691,7 @@ def test_query_insert(cluster, query_array):
     q = 'INSERT INTO "{}" ($timestamp, {}) VALUES (NOW(), {})'.format(
         table.get_name(), col, val
     )
-    (idx, res) = qdbnp.query(cluster, q)
+    (idx, res) = qdbnp.query(cluster_connection, q)
 
     assert len(idx) == 0
     assert len(res) == len(idx)

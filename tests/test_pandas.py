@@ -362,22 +362,22 @@ def test_write_dataframe_create_table_with_shard_size(
 
 
 def test_query(
-    cluster,
+    cluster_connection,
     qdbpd_write_fn,  # parametrized
     qdbpd_query_fn,  # parametrized
     gen_df,  # parametrized
-    native_cluster,
+    native_connection,
     column_name,
     table_name,
 ):
     ctype, _, df1 = gen_df
-    table = native_cluster.table(table_name)
+    table = native_connection.table(table_name)
     table.create([quasardb.ColumnInfo(ctype, column_name)])
-    qdbpd_write_fn(df1, native_cluster, table)
+    qdbpd_write_fn(df1, native_connection, table)
 
     df2 = (
         qdbpd_query_fn(
-            cluster,
+            cluster_connection,
             'SELECT $timestamp, {} FROM "{}"'.format(column_name, table_name),
         )
         .set_index("$timestamp")

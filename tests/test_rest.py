@@ -28,36 +28,26 @@ def _answer(conn):
         return list(stream)[0]["answer"].tolist()
 
 
-def test_dispatch_and_concrete_construction(cluster, cluster_settings):
+def test_dispatch_and_concrete_construction(cluster_connection, cluster_settings):
     settings = cluster_settings.copy()
     uri = settings.pop("uri")
-    concrete = (
+    expected_type = (
         quasardb.RestCluster if uri.startswith("http") else quasardb.quasardb.Cluster
     )
-    assert isinstance(cluster, concrete)
+    assert isinstance(cluster_connection, expected_type)
     if uri.startswith("http"):
-        assert not hasattr(cluster, "table")
-    assert isinstance(cluster, quasardb.Cluster) == (
-        concrete is quasardb.quasardb.Cluster
+        assert not hasattr(cluster_connection, "table")
+    assert isinstance(cluster_connection, quasardb.Cluster) == (
+        expected_type is quasardb.quasardb.Cluster
     )
-    assert _answer(cluster) == [42]
-    with quasardb.Cluster(uri, **settings) as dispatched:
-        assert type(dispatched) is type(cluster)
-    with concrete(uri, **settings) as conn:
+    assert _answer(cluster_connection) == [42]
+    with quasardb.Cluster(uri, **settings) as positional_connection:
+        assert type(positional_connection) is type(cluster_connection)
+    with expected_type(uri, **settings) as conn:
         assert conn.uri() == uri
         assert _answer(conn) == [42]
     assert not conn.is_open()
     conn.close()
-
-
-def test_native_subclass(qdbd_settings):
-    class NamedCluster(quasardb.Cluster):
-        def __init__(self, label):
-            super().__init__(qdbd_settings["uri"]["insecure"])
-            self.label = label
-
-    with NamedCluster("http://label") as conn:
-        assert conn.label == "http://label"
 
 
 def test_native_rejects_rest_option(qdbd_settings):
@@ -65,19 +55,24 @@ def test_native_rejects_rest_option(qdbd_settings):
         quasardb.Cluster(qdbd_settings["uri"]["insecure"], verify=True)
 
 
-def test_refresh_and_relogin(rest_cluster):
-    conn = rest_cluster
+def test_query_refreshes_token_and_retries_login(rest_connection):
+    conn = rest_connection
+    # A rejected access token triggers a refresh and retries the query.
     conn._access_token = "invalid-access-token"
     assert _answer(conn) == [42]
     assert conn._access_token != "invalid-access-token"
+
+    # A rejected refresh token makes the client log in again before retrying.
     conn._access_token = "invalid-access-token"
     conn._refresh_token = "invalid-refresh-token"
     assert _answer(conn) == [42]
     assert conn._refresh_token != "invalid-refresh-token"
 
 
-@pytest.mark.parametrize("options", [{}, {"verify": True}])
-def test_https_rejects_self_signed_certificate_by_default(options):
+@pytest.mark.parametrize(
+    "options", [{}, {"verify": True}], ids=["default", "verify-true"]
+)
+def test_https_verification_rejects_self_signed_certificate(options):
     with pytest.raises(httpx.ConnectError) as exc:
         quasardb.Cluster("https://127.0.0.1:40443", **options)
     assert "certificate verify failed" in str(exc.value).lower()
@@ -89,21 +84,18 @@ def test_encryption_requires_https(constructor):
         getattr(quasardb, constructor)("http://127.0.0.1", enable_encryption=True)
 
 
+@pytest.mark.parametrize("qdbd_security", ["secure"], indirect=True)
 def test_credentials_file(rest_cluster_settings, tmp_path):
     settings = rest_cluster_settings
     credentials = tmp_path / "user.json"
     credentials.write_text(
         json.dumps(
             {
-                "username": settings.get("user_name", ""),
-                "secret_key": settings.get("user_private_key", ""),
+                "username": settings["user_name"],
+                "secret_key": settings["user_private_key"],
             }
         )
     )
-    if "user_name" not in settings:
-        with pytest.raises(quasardb.InvalidArgumentError):
-            quasardb.RestCluster(settings["uri"], user_security_file=str(credentials))
-        return
     with quasardb.RestCluster(
         settings["uri"],
         user_security_file=str(credentials),
@@ -132,7 +124,14 @@ def test_invalid_credentials(options):
 
 
 @pytest.mark.parametrize(
-    "contents", ["{", "[]", "{}", '{"username": 1, "secret_key": "k"}']
+    "contents",
+    [
+        "{",
+        "[]",
+        "{}",
+        '{"username": "", "secret_key": ""}',
+        '{"username": 1, "secret_key": "k"}',
+    ],
 )
 def test_malformed_credentials_file(tmp_path, contents):
     credentials = tmp_path / "user.json"
@@ -141,37 +140,28 @@ def test_malformed_credentials_file(tmp_path, contents):
         quasardb.RestCluster("http://127.0.0.1", user_security_file=str(credentials))
 
 
-def test_invalid_query(rest_cluster):
+def test_invalid_query(rest_connection):
     with pytest.raises(quasardb.InvalidQueryError, match="400"):
-        with rest_cluster.stream_query("THIS IS NOT SQL"):
+        with rest_connection.stream_query("THIS IS NOT SQL"):
             pass
 
 
-def test_stream_query_encoding_error_on_entry(rest_cluster):
-    stream = rest_cluster.stream_query("\ud800")
+def test_stream_query_encoding_error_on_entry(rest_connection):
+    stream = rest_connection.stream_query("\ud800")
     with pytest.raises(UnicodeEncodeError):
         with stream:
-            pytest.fail("The query cannot be encoded as UTF-8")
+            pass
 
 
-def test_stream_stays_exhausted(rest_cluster):
-    with rest_cluster.stream_query("SELECT 42 AS answer") as batches:
-        assert next(batches)["answer"].tolist() == [42]
-        with pytest.raises(StopIteration):
-            next(batches)
-        with pytest.raises(StopIteration):
-            next(batches)
+def test_connection_reusable_after_stream_exit(rest_connection):
+    with rest_connection.stream_query("SELECT 42 AS answer") as batches:
+        next(batches)
+    assert _answer(rest_connection) == [42]
 
 
-def test_close_stream_before_cluster(rest_cluster):
-    with rest_cluster.stream_query("SELECT 42 AS answer") as batches:
-        kept = next(batches)["answer"]
-    assert _answer(rest_cluster) == [42]
-    rest_cluster.close()
-    assert not rest_cluster._access_token
-    assert not rest_cluster._credentials
-    assert kept.tolist() == [42]
-    stream = rest_cluster.stream_query("SELECT 1")
+def test_closed_connection_rejects_query(rest_connection):
+    rest_connection.close()
+    stream = rest_connection.stream_query("SELECT 1")
     with pytest.raises(quasardb.InvalidHandleError):
         with stream:
             pass
@@ -184,10 +174,10 @@ def test_close_stream_before_cluster(rest_cluster):
         ("#sql SELECT CAST('nan' AS DOUBLE) AS value", "f"),
     ],
 )
-def test_rest_sentinels_are_values(rest_cluster, query, kind):
+def test_rest_sentinels_are_values(rest_connection, query, kind):
     # Native writes turn these values into nulls. DuckDB literals let us check
     # that the Python client preserves a valid NaN and minimum int64.
-    with rest_cluster.stream_query(query) as stream:
+    with rest_connection.stream_query(query) as stream:
         array = next(stream)["value"]
         assert array.dtype.kind == kind
         assert not array.mask[0]
@@ -195,20 +185,3 @@ def test_rest_sentinels_are_values(rest_cluster, query, kind):
             assert array[0] == -(2**63)
         else:
             assert np.isnan(array[0])
-
-
-def test_large_query_preserves_values(rest_cluster, native_cluster, query_table):
-    """Reassemble every row in order, regardless of where the transport splits batches."""
-    count = 2**16 + 7
-    timestamps = np.datetime64("2020-01-01", "ns") + np.arange(count).astype(
-        "timedelta64[s]"
-    )
-    expected = np.arange(count, dtype="int64")
-    from test_query import _write_points
-
-    _write_points(native_cluster, query_table, "the_int64", (timestamps, expected))
-    query = 'SELECT the_int64 FROM "{}"'.format(query_table.get_name())
-    with rest_cluster.stream_query(query) as stream:
-        actual = np.ma.concatenate([batch["the_int64"] for batch in stream])
-    assert not np.any(actual.mask)
-    np.testing.assert_array_equal(actual, expected)

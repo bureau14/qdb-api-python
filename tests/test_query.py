@@ -423,10 +423,10 @@ def test_returns_count_data_with_count_select(
 
 
 def test_returns_count_data_with_count_select_numpy(
-    cluster, native_cluster, query_table, intervals
+    cluster_connection, native_connection, query_table, intervals
 ):
     start_time = tslib._start_time(intervals)
-    _ = _insert_double_points(native_cluster, query_table, start_time, 10)
+    _ = _insert_double_points(native_connection, query_table, start_time, 10)
     query = (
         "select count("
         + tslib._double_col_name(query_table)
@@ -436,7 +436,7 @@ def test_returns_count_data_with_count_select_numpy(
         + str(tslib._start_year(intervals))
         + ", +100d)"
     )
-    (idx, res) = qdbnp.query(cluster, query)
+    (idx, res) = qdbnp.query(cluster_connection, query)
 
     assert len(res) == 1
     counts = res[0]
@@ -448,16 +448,16 @@ def test_returns_count_data_with_count_select_numpy(
 
 
 def test_string_query_returns_unicode_numpy(
-    cluster, native_cluster, query_table, intervals
+    cluster_connection, native_connection, query_table, intervals
 ):
     start_time = tslib._start_time(intervals)
     inserted_string_data = _insert_string_points(
-        native_cluster, query_table, start_time, 10
+        native_connection, query_table, start_time, 10
     )
     column_name = tslib._string_col_name(query_table)
     query = 'SELECT "{}" FROM "{}"'.format(column_name, query_table.get_name())
 
-    (idx, res) = qdbnp.query(cluster, query)
+    (idx, res) = qdbnp.query(cluster_connection, query)
 
     assert len(res) == 1
     xs = res[0]
@@ -468,16 +468,16 @@ def test_string_query_returns_unicode_numpy(
 
 
 def test_blob_query_returns_bytes_numpy(
-    cluster, native_cluster, query_table, intervals
+    cluster_connection, native_connection, query_table, intervals
 ):
     start_time = tslib._start_time(intervals)
     inserted_blob_data = _insert_blob_points(
-        native_cluster, query_table, start_time, 10
+        native_connection, query_table, start_time, 10
     )
     column_name = tslib._blob_col_name(query_table)
     query = 'SELECT "{}" FROM "{}"'.format(column_name, query_table.get_name())
 
-    (idx, res) = qdbnp.query(cluster, query)
+    (idx, res) = qdbnp.query(cluster_connection, query)
 
     assert len(res) == 1
     xs = res[0]

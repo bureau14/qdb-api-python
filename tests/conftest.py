@@ -49,13 +49,13 @@ def _qdbd_settings():
 
 
 @pytest.fixture(scope="module", params=["insecure", "secure"])
-def backend(request):
+def qdbd_security(request):
     return request.param
 
 
-def _cluster_settings(transport, backend, qdbd_settings):
-    connection = {"uri": qdbd_settings["uri"][backend]}
-    if backend == "secure":
+def _cluster_settings(transport, qdbd_security, qdbd_settings):
+    connection = {"uri": qdbd_settings["uri"][qdbd_security]}
+    if qdbd_security == "secure":
         for key in (
             "user_name",
             "user_private_key",
@@ -70,7 +70,7 @@ def _cluster_settings(transport, backend, qdbd_settings):
             ("rest-https", "insecure"): "https://127.0.0.1:40443",
             ("rest-https", "secure"): "https://127.0.0.1:40444",
         }
-        connection["uri"] = endpoints[transport, backend]
+        connection["uri"] = endpoints[transport, qdbd_security]
         # HTTPS secures the REST connection independently of the qdbd backend.
         connection["enable_encryption"] = connection["uri"].startswith("https://")
     if connection["uri"].startswith("https://"):
@@ -80,19 +80,19 @@ def _cluster_settings(transport, backend, qdbd_settings):
 
 
 @pytest.fixture(scope="module", params=["native", "rest-http", "rest-https"])
-def cluster_settings(request, backend, qdbd_settings):
-    return _cluster_settings(request.param, backend, qdbd_settings)
+def cluster_settings(request, qdbd_security, qdbd_settings):
+    return _cluster_settings(request.param, qdbd_security, qdbd_settings)
 
 
 @pytest.fixture(scope="module", params=["rest-http", "rest-https"])
-def rest_cluster_settings(request, backend, qdbd_settings):
-    return _cluster_settings(request.param, backend, qdbd_settings)
+def rest_cluster_settings(request, qdbd_security, qdbd_settings):
+    return _cluster_settings(request.param, qdbd_security, qdbd_settings)
 
 
 @pytest.fixture(scope="module")
-def native_cluster(backend, qdbd_settings):
+def native_connection(qdbd_security, qdbd_settings):
     # Query setup writes to the same qdbd that serves the selected endpoint.
-    settings = _cluster_settings("native", backend, qdbd_settings)
+    settings = _cluster_settings("native", qdbd_security, qdbd_settings)
     with quasardb.Cluster(**settings) as conn:
         yield conn
 
@@ -280,8 +280,8 @@ def table(native_insecure_cluster, entry_name):
 
 
 @pytest.fixture
-def query_table(native_cluster, entry_name):
-    return _create_table(native_cluster, entry_name)
+def query_table(native_connection, entry_name):
+    return _create_table(native_connection, entry_name)
 
 
 @pytest.fixture
@@ -745,14 +745,21 @@ def gen_arrays(gen_cdtype, sparsify, row_count):
 
 
 def _array_with_index_and_table(
-    native_cluster, table_name, column_name, ctype, dtype, data, start_date, row_count
+    native_connection,
+    table_name,
+    column_name,
+    ctype,
+    dtype,
+    data,
+    start_date,
+    row_count,
 ):
 
     index = pd.Index(
         pd.date_range(start_date, periods=row_count, freq="s"), name="$timestamp"
     ).to_numpy(dtype=np.dtype("datetime64[ns]"))
 
-    table = native_cluster.table(table_name)
+    table = native_connection.table(table_name)
 
     columns = [quasardb.ColumnInfo(ctype, column_name)]
     table.create(columns)
@@ -1086,12 +1093,12 @@ def mock_failure_options(mock_failure_count):
 
 
 @pytest.fixture
-def cluster(cluster_settings):
+def cluster_connection(cluster_settings):
     with quasardb.Cluster(**cluster_settings) as conn:
         yield conn
 
 
 @pytest.fixture
-def rest_cluster(rest_cluster_settings):
+def rest_connection(rest_cluster_settings):
     with quasardb.Cluster(**rest_cluster_settings) as conn:
         yield conn
