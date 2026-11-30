@@ -341,21 +341,22 @@ def test_write_dataframe_create_table_with_shard_size(
     _assert_df_equal(df1, df2)
 
 
+@conftest.override_cluster_endpoints()
 def test_query(
-    query_connection,
     qdbpd_write_fn,  # parametrized
     qdbpd_query_fn,  # parametrized
+    native_connection,
     df_with_table,  # parametrized
     qdbd_connection,
     column_name,
     table_name,
 ):
     (_, _, df1, table) = df_with_table
-    qdbpd_write_fn(df1, qdbd_connection, table)
+    qdbpd_write_fn(df1, native_connection, table)
 
     df2 = (
         qdbpd_query_fn(
-            query_connection,
+            qdbd_connection,
             'SELECT $timestamp, {} FROM "{}"'.format(column_name, table_name),
         )
         .set_index("$timestamp")

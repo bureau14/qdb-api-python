@@ -47,9 +47,15 @@ from typing import (
 
 import quasardb
 import quasardb.table_cache as table_cache
-from quasardb import Cluster
-from quasardb.quasardb import Table, Writer
-from quasardb.typing import DType, MaskedArrayAny, NDArrayAny, NDArrayTime, RangeSet
+from quasardb.quasardb import Cluster, Table, Writer
+from quasardb.typing import (
+    ClusterConnection,
+    DType,
+    MaskedArrayAny,
+    NDArrayAny,
+    NDArrayTime,
+    RangeSet,
+)
 
 logger = logging.getLogger("quasardb.numpy")
 
@@ -1116,11 +1122,9 @@ def _xform_query_results(
         return idx, [x[1] for x in xs]
 
 
-def _query_batch_size(cluster: quasardb.Cluster, batch_size: Optional[int]) -> int:
+def _query_batch_size(batch_size: Optional[int]) -> int:
     if batch_size is None:
-        # Pool sessions forward the transport's default. Native connections
-        # and third-party stream_query implementations use the NumPy default.
-        return getattr(cluster, "_default_query_batch_size", 2**16)
+        return 2**16
     if not isinstance(batch_size, int):
         raise TypeError(
             "batch_size should be an integer, but got: {} with value {}".format(
@@ -1131,12 +1135,12 @@ def _query_batch_size(cluster: quasardb.Cluster, batch_size: Optional[int]) -> i
 
 
 def stream_query(
-    cluster: quasardb.Cluster,
+    cluster: ClusterConnection,
     query: str,
     *,
     index: Optional[Union[str, int]] = None,
     dict: bool = False,
-    batch_size: Optional[int] = None,
+    batch_size: Optional[int] = 2**16,
 ) -> Iterator[
     Tuple[NDArrayAny, Union[Dict[str, MaskedArrayAny], List[MaskedArrayAny]]]
 ]:
@@ -1168,11 +1172,11 @@ def stream_query(
       Defaults to False.
 
     batch_size : optional[int]
-      The maximum number of rows per yielded batch on native connections. If
-      unset, uses 2^16 (65536) rows as batch size by default. A value of 0
-      disables batching and yields the entire result as a single batch.
-      REST ignores batch_size, yields server-sized batches, and logs a warning
-      if a positive size is supplied.
+      The maximum number of rows per yielded batch. If unset, uses 2^16 (65536)
+      rows as batch size by default. Native clusters fill each batch except the
+      last. A value of 0 disables native batching and yields the entire result
+      as a single batch. The REST server accepts integer batch sizes from 2048
+      through 65536 rows, inclusive, and may return fewer rows in any batch.
 
     Returns:
     --------
@@ -1191,7 +1195,7 @@ def stream_query(
     ... ):
     ...     process(idx, cols)
     """
-    batch_size = _query_batch_size(cluster, batch_size)
+    batch_size = _query_batch_size(batch_size)
     offset = 0
     with cluster.stream_query(query, batch_size=batch_size) as stream:
         for batch in stream:
@@ -1235,7 +1239,7 @@ def _concat_query_batches(
 
 
 def query(
-    cluster: quasardb.Cluster,
+    cluster: ClusterConnection,
     query: str,
     index: Optional[Union[str, int]] = None,
     dict: bool = False,

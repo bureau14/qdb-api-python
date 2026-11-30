@@ -37,9 +37,8 @@ from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple, Un
 import quasardb
 import quasardb.numpy as qdbnp
 import quasardb.table_cache as table_cache
-from quasardb import Cluster
-from quasardb.quasardb import Table, Writer
-from quasardb.typing import DType, MaskedArrayAny, Range, RangeSet
+from quasardb.quasardb import Cluster, Table, Writer
+from quasardb.typing import ClusterConnection, DType, MaskedArrayAny, Range, RangeSet
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -96,7 +95,7 @@ TableLike = Union[str, Table]
 
 
 def query(
-    cluster: Cluster,
+    cluster: ClusterConnection,
     query: str,
     index: Optional[Union[str, int]] = None,
     blobs: bool = False,
@@ -187,7 +186,7 @@ def _arrow_query_frame(
     # Keep PyArrow optional for callers using the native pandas adapter.
     import pyarrow as pa
     import pyarrow.compute as pc
-    from quasardb._rest import _query_column
+    from quasardb.rest import _query_column
 
     # Keep the first position and last value of duplicate column names,
     # just as the REST dictionary reader does.
@@ -232,11 +231,11 @@ def _arrow_query_frame(
 
 
 def stream_query(
-    cluster: Cluster,
+    cluster: ClusterConnection,
     query: str,
     *,
     index: Optional[Union[str, int]] = None,
-    batch_size: Optional[int] = None,
+    batch_size: Optional[int] = 2**16,
     arrow: bool = False,
 ) -> Iterator[pd.DataFrame]:
     """
@@ -267,11 +266,12 @@ def stream_query(
       `query()`.
 
     batch_size : optional[int]
-      The maximum number of rows per yielded DataFrame on native connections.
-      If unset, uses 2^16 (65536) rows as batch size by default. A value of 0
-      disables batching and yields the entire result as a single DataFrame.
-      REST ignores batch_size, yields server-sized DataFrames, and logs a warning
-      if a positive size is supplied.
+      The maximum number of rows per yielded DataFrame. If unset, uses 2^16
+      (65536) rows as batch size by default. Native clusters fill each DataFrame
+      except the last. A value of 0 disables native batching and yields the
+      entire result as a single DataFrame. The REST server accepts integer batch sizes
+      from 2048 through 65536 rows, inclusive. Any DataFrame may contain fewer
+      rows than requested.
 
     arrow : bool, default False
       Convert each REST Arrow batch directly to a DataFrame. Native connections
@@ -284,11 +284,8 @@ def stream_query(
     ...     process(df)
     """
     if arrow:
-        reader = cluster.stream_query(
-            query, batch_size=qdbnp._query_batch_size(cluster, batch_size)
-        )
-        # Entering the reader executes the SQL, including statements with side effects.
-        arrow_batches = getattr(reader, "arrow_batches", None)
+        # Reject unsupported transports before executing SQL with side effects.
+        arrow_batches = getattr(cluster, "stream_arrow_batches", None)
         if arrow_batches is None:
             raise NotImplementedError("arrow=True requires a REST connection")
 
@@ -296,8 +293,10 @@ def stream_query(
         # text columns that already have the dtype pandas would infer.
         string_dtype = pd.Series([""]).dtype
         offset = 0
-        with reader:
-            for batch in arrow_batches():
+        with arrow_batches(
+            query, batch_size=qdbnp._query_batch_size(batch_size)
+        ) as batches:
+            for batch in batches:
                 yield _arrow_query_frame(batch, index, offset, string_dtype)
                 offset += batch.num_rows
         return

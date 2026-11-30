@@ -1,5 +1,6 @@
 # # pylint: disable=C0103,C0111,C0302,W0212
 import pytest
+import conftest
 import quasardb
 import numpy as np
 import quasardb.numpy as qdbnp
@@ -394,11 +395,12 @@ def test_returns_count_data_with_count_select(qdbd_connection, table, intervals)
     assert res[0]["count(the_double)"] == 10
 
 
+@conftest.override_cluster_endpoints()
 def test_returns_count_data_with_count_select_numpy(
-    query_connection, qdbd_connection, table, intervals
+    qdbd_connection, native_connection, table, intervals
 ):
     start_time = tslib._start_time(intervals)
-    _ = _insert_double_points(qdbd_connection, table, start_time, 10)
+    _ = _insert_double_points(native_connection, table, start_time, 10)
     query = (
         "select count("
         + tslib._double_col_name(table)
@@ -408,7 +410,7 @@ def test_returns_count_data_with_count_select_numpy(
         + str(tslib._start_year(intervals))
         + ", +100d)"
     )
-    (idx, res) = qdbnp.query(query_connection, query)
+    (idx, res) = qdbnp.query(qdbd_connection, query)
 
     assert len(res) == 1
     counts = res[0]
@@ -419,15 +421,18 @@ def test_returns_count_data_with_count_select_numpy(
     assert counts[0] == 10
 
 
+@conftest.override_cluster_endpoints()
 def test_string_query_returns_unicode_numpy(
-    query_connection, qdbd_connection, table, intervals
+    qdbd_connection, native_connection, table, intervals
 ):
     start_time = tslib._start_time(intervals)
-    inserted_string_data = _insert_string_points(qdbd_connection, table, start_time, 10)
+    inserted_string_data = _insert_string_points(
+        native_connection, table, start_time, 10
+    )
     column_name = tslib._string_col_name(table)
     query = 'SELECT "{}" FROM "{}"'.format(column_name, table.get_name())
 
-    (idx, res) = qdbnp.query(query_connection, query)
+    (idx, res) = qdbnp.query(qdbd_connection, query)
 
     assert len(res) == 1
     xs = res[0]
@@ -437,15 +442,16 @@ def test_string_query_returns_unicode_numpy(
     np.testing.assert_array_equal(xs, inserted_string_data[1])
 
 
+@conftest.override_cluster_endpoints()
 def test_blob_query_returns_bytes_numpy(
-    query_connection, qdbd_connection, table, intervals
+    qdbd_connection, native_connection, table, intervals
 ):
     start_time = tslib._start_time(intervals)
-    inserted_blob_data = _insert_blob_points(qdbd_connection, table, start_time, 10)
+    inserted_blob_data = _insert_blob_points(native_connection, table, start_time, 10)
     column_name = tslib._blob_col_name(table)
     query = 'SELECT "{}" FROM "{}"'.format(column_name, table.get_name())
 
-    (idx, res) = qdbnp.query(query_connection, query)
+    (idx, res) = qdbnp.query(qdbd_connection, query)
 
     assert len(res) == 1
     xs = res[0]
