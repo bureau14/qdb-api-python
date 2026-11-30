@@ -1,5 +1,3 @@
-"""Pooled HTTPX transport and incremental Arrow IPC query conversion."""
-
 from __future__ import annotations
 
 import datetime
@@ -8,8 +6,7 @@ import json
 import logging
 import ssl
 from contextlib import contextmanager
-from types import TracebackType
-from typing import TYPE_CHECKING, Dict, Iterator, Optional, Type
+from typing import TYPE_CHECKING, Dict, Iterator, Optional
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -85,6 +82,7 @@ def _credentials(
     ):
         raise TypeError("REST credentials and security file must be strings")
     if not user_security_file:
+        # Two empty strings select anonymous access. Otherwise both fields are required.
         if bool(user_name) != bool(user_private_key):
             raise InvalidArgumentError("Provide both user_name and user_private_key")
         return (
@@ -269,12 +267,7 @@ class RestCluster:
     def __enter__(self) -> RestCluster:
         return self
 
-    def __exit__(
-        self,
-        exc_type: Optional[Type[BaseException]],
-        exc_value: Optional[BaseException],
-        exc_tb: Optional[TracebackType],
-    ) -> None:
+    def __exit__(self, exc_type: object, exc_value: object, exc_tb: object) -> None:
         self.close()
 
     def is_open(self) -> bool:
@@ -287,19 +280,38 @@ class RestCluster:
     def stream_query(
         self, query: str, *, batch_size: int = 2048
     ) -> Iterator[Iterator[Dict[str, MaskedArrayAny]]]:
-        """Enter the reader in a with block and iterate over nonempty server batches.
+        """Stream REST query results as batches of NumPy masked arrays.
 
-        Consume batches inside the with-block, which owns the HTTP response and
-        Arrow reader. Yielded arrays remain valid after the block exits.
+        Enter the returned context manager with ``with`` and iterate over the
+        batches inside the block. Exiting the block closes the HTTP response.
+        Arrays from batches already yielded remain valid after the block exits.
 
-        The REST server accepts integer batch_size values from 2048 through 65536
-        rows, inclusive. The default is 2048. Any batch may contain fewer rows
-        than requested.
+        Parameters
+        ----------
+        query : str
+            The query to execute.
+        batch_size : int, optional
+            Maximum number of rows per batch. Defaults to 2048. The REST server
+            accepts integers from 2048 through 65536, inclusive. Any batch may
+            contain fewer rows than requested.
 
-        Arrow validity determines the mask. Valid NaN and INT64_MIN values are
-        unmasked, and typed all-null columns retain their Arrow-derived dtype.
-        The native reader masks those sentinel values and uses float64 when an
-        entire result column is null.
+        Returns
+        -------
+        context manager
+            On entry, yields an iterator over nonempty batches. Each batch is a
+            dict mapping column names to NumPy masked arrays. An empty result
+            yields no batches.
+
+            The mask comes from Arrow's validity bitmap. Valid NaN and INT64_MIN
+            values remain unmasked, and typed all-null columns retain their
+            Arrow-derived NumPy dtype. The native reader masks these sentinel
+            values and uses float64 for entirely null result columns.
+
+        Examples
+        --------
+        >>> with conn.stream_query("SELECT price FROM trades", batch_size=4096) as batches:
+        ...     for batch in batches:
+        ...         process(batch["price"])
         """
         if not self.is_open():
             raise InvalidHandleError("REST connection is closed")
