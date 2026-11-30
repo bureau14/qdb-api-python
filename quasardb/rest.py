@@ -292,8 +292,9 @@ class RestCluster:
         Consume batches inside the with-block, which owns the HTTP response and
         Arrow reader. Yielded arrays remain valid after the block exits.
 
-        batch_size is a positive integer and defaults to 2048. The REST server
-        enforces its supported range and may return fewer rows in any batch.
+        The REST server accepts integer batch_size values from 2048 through 65536
+        rows, inclusive. The default is 2048. Any batch may contain fewer rows
+        than requested.
 
         Arrow validity determines the mask. Valid NaN and INT64_MIN values are
         unmasked, and typed all-null columns retain their Arrow-derived dtype.
