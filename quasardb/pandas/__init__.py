@@ -205,8 +205,9 @@ def stream_query(
       The maximum number of rows per yielded DataFrame. If unset, uses 2^16
       (65536) rows as batch size by default. Native clusters fill each DataFrame
       except the last. A value of 0 disables native batching and yields the
-      entire result as a single DataFrame. REST clusters accept sizes from 2048
-      through 65536 and may yield fewer rows in any DataFrame.
+      entire result as a single DataFrame. REST connections require a positive
+      integer. The REST server enforces its supported range and may return
+      fewer rows in any DataFrame.
 
     Examples:
     ---------

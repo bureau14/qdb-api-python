@@ -208,7 +208,7 @@ class RestCluster:
         raise Error(message)
 
     def _authenticate(self, *, refresh: bool = False) -> None:
-        """Refresh on request, falling back to login only when refresh is refused."""
+        """Log in, or refresh when refresh=True. A 401 from refresh falls back to login."""
         if refresh:
             response = self._client.post(
                 "auth/refresh", json={"refresh_token": self._refresh_token}
@@ -292,9 +292,8 @@ class RestCluster:
         Consume batches inside the with-block, which owns the HTTP response and
         Arrow reader. Yielded arrays remain valid after the block exits.
 
-        batch_size limits each Arrow batch to at most that many rows. It defaults
-        to 2048 and accepts integers from 2048 through 65536. Any batch may be
-        shorter than the requested size.
+        batch_size is a positive integer and defaults to 2048. The REST server
+        enforces its supported range and may return fewer rows in any batch.
 
         Arrow validity determines the mask. Valid NaN and INT64_MIN values are
         unmasked, and typed all-null columns retain their Arrow-derived dtype.
@@ -303,10 +302,10 @@ class RestCluster:
         """
         if not self.is_open():
             raise InvalidHandleError("REST connection is closed")
-        if not isinstance(batch_size, int):
+        if not isinstance(batch_size, int) or isinstance(batch_size, bool):
             raise TypeError("batch_size must be an integer")
-        if not 2048 <= batch_size <= 65536:
-            raise InvalidArgumentError("REST batch_size must be between 2048 and 65536")
+        if batch_size <= 0:
+            raise InvalidArgumentError("REST batch_size must be positive")
         with self._post_query(query, batch_size) as response:
             chunks = response.iter_raw()
             source = io.BufferedReader(_ArrowInput(chunks))
@@ -315,7 +314,7 @@ class RestCluster:
                 yield _stream_batches(reader, response, chunks)
 
 
-_FIXED_WIDTH_DTYPES = {pa.int64(): np.dtype("int64"), pa.float64(): np.dtype("float64")}
+_fixed_width_dtypes = {pa.int64(): np.dtype("int64"), pa.float64(): np.dtype("float64")}
 
 
 def _masked_array(array: pa.Array) -> MaskedArrayAny:
@@ -334,7 +333,7 @@ def _masked_array(array: pa.Array) -> MaskedArrayAny:
             array = array.cast(pa.timestamp("ns", tz=dtype.tz), safe=True)
         numpy_dtype = np.dtype("datetime64[ns]")
     else:
-        numpy_dtype = _FIXED_WIDTH_DTYPES.get(dtype)
+        numpy_dtype = _fixed_width_dtypes.get(dtype)
     if numpy_dtype is not None:
         # A slice shares its original values buffer. Arrow counts the offset
         # in rows and NumPy counts it in bytes.
