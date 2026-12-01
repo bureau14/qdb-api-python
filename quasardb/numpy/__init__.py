@@ -1122,18 +1122,6 @@ def _xform_query_results(
         return idx, [x[1] for x in xs]
 
 
-def _query_batch_size(batch_size: Optional[int]) -> int:
-    if batch_size is None:
-        return 2**16
-    if not isinstance(batch_size, int):
-        raise TypeError(
-            "batch_size should be an integer, but got: {} with value {}".format(
-                type(batch_size), str(batch_size)
-            )
-        )
-    return batch_size
-
-
 def stream_query(
     cluster: ClusterConnection,
     query: str,
@@ -1195,7 +1183,15 @@ def stream_query(
     ... ):
     ...     process(idx, cols)
     """
-    batch_size = _query_batch_size(batch_size)
+    if batch_size is None:
+        batch_size = 2**16
+    elif not isinstance(batch_size, int):
+        raise TypeError(
+            "batch_size should be an integer, but got: {} with value {}".format(
+                type(batch_size), str(batch_size)
+            )
+        )
+
     offset = 0
     with cluster.stream_query(query, batch_size=batch_size) as stream:
         for batch in stream:

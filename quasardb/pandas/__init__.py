@@ -100,8 +100,6 @@ def query(
     index: Optional[Union[str, int]] = None,
     blobs: bool = False,
     numpy: bool = True,
-    *,
-    arrow: bool = False,
 ) -> pd.DataFrame:
     """
     Execute *query* and return the result as a pandas DataFrame.
@@ -120,10 +118,6 @@ def query(
     index : str | int | None, default None
         Column to use as index.  When None a synthetic index is created and
         named "$index".
-
-    arrow : bool, default False
-        On a REST connection, convert each Arrow batch directly to pandas. Native
-        connections raise NotImplementedError if arrow=True.
 
     blobs, numpy
         DEPRECATED - no longer used.  Supplying a non-default value raises a
@@ -148,7 +142,7 @@ def query(
 
     logger.debug("querying and returning as DataFrame: %s", query)
 
-    dfs = stream_query(cluster, query, index=index, arrow=arrow)
+    dfs = stream_query(cluster, query, index=index)
 
     # Detect the empty stream via StopIteration rather than catching the
     # ValueError pd.concat raises for it: concat drives the generator, and
@@ -186,23 +180,19 @@ def _arrow_query_frame(
     # Keep PyArrow optional for callers using the native pandas adapter.
     import pyarrow as pa
     import pyarrow.compute as pc
-    from quasardb.rest import _query_column
 
     # Keep the first position and last value of duplicate column names,
     # just as the REST dictionary reader does.
     columns = {}
-    try:
-        for name, array in zip(batch.schema.names, batch.columns):
-            array = _query_column(array)
-            if array.type in (pa.string(), pa.large_string()):
-                # The standard reader's NumPy Unicode dtype strips trailing NULs.
-                array = pc.utf8_rtrim(array, characters="\x00")
-            elif pa.types.is_null(array.type):
-                array = array.cast(pa.float64())
-            columns[name] = array
-        frame = pa.table(columns).to_pandas(ignore_metadata=True)
-    except pa.ArrowException as exc:
-        raise quasardb.Error("REST Arrow stream is invalid or interrupted") from exc
+
+    for name, array in zip(batch.schema.names, batch.columns):
+        # Conform arrow results shape to whats expected from masked arrays
+        if array.type in (pa.string(), pa.large_string()):
+            array = pc.utf8_rtrim(array, characters="\x00")
+        elif pa.types.is_null(array.type):
+            array = array.cast(pa.float64())
+        columns[name] = array
+    frame = pa.table(columns).to_pandas(ignore_metadata=True)
 
     for name, column in columns.items():
         series = frame[name]
@@ -217,10 +207,6 @@ def _arrow_query_frame(
         frame.index = pd.Index(np.arange(offset, offset + len(frame)), name="$index")
     else:
         name = list(columns)[qdbnp._query_index_position(columns, index)]
-        if columns[name].null_count:
-            raise ValueError(
-                "Invalid index: null values detected. An index is never allowed to have null values."
-            )
         row_index = pd.Index(frame.pop(name), name=index)
         if not len(frame.columns):
             # The standard frame constructor gives an index-only result an empty RangeIndex.
@@ -236,7 +222,6 @@ def stream_query(
     *,
     index: Optional[Union[str, int]] = None,
     batch_size: Optional[int] = 2**16,
-    arrow: bool = False,
 ) -> Iterator[pd.DataFrame]:
     """
     Execute a query and stream the results as pandas DataFrames. Returns a
@@ -273,29 +258,21 @@ def stream_query(
       from 2048 through 65536 rows, inclusive. Any DataFrame may contain fewer
       rows than requested.
 
-    arrow : bool, default False
-      Convert each REST Arrow batch directly to a DataFrame. Native connections
-      raise NotImplementedError when the generator is advanced with arrow=True.
-
     Examples:
     ---------
 
     >>> for df in qdbpd.stream_query(conn, "SELECT * FROM my_table"):
     ...     process(df)
     """
-    if arrow:
-        # Reject unsupported transports before executing SQL with side effects.
-        arrow_batches = getattr(cluster, "stream_arrow_batches", None)
-        if arrow_batches is None:
-            raise NotImplementedError("arrow=True requires a REST connection")
-
+    stream_query_arrow = getattr(cluster, "stream_query_arrow", None)
+    if stream_query_arrow:
+        if batch_size is None:
+            batch_size = 2**16
         # Probe the active pandas string dtype once so each batch can skip converting
         # text columns that already have the dtype pandas would infer.
         string_dtype = pd.Series([""]).dtype
         offset = 0
-        with arrow_batches(
-            query, batch_size=qdbnp._query_batch_size(batch_size)
-        ) as batches:
+        with stream_query_arrow(query, batch_size=batch_size) as batches:
             for batch in batches:
                 yield _arrow_query_frame(batch, index, offset, string_dtype)
                 offset += batch.num_rows
