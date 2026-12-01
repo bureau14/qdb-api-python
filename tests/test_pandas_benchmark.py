@@ -96,4 +96,6 @@ def test_benchmark_dataframe_query(
 
     q = 'SELECT "{}" FROM "{}"'.format(column_name, table.get_name())
 
-    benchmark(qdbpd.query, qdbd_connection, q)
+    result = benchmark(qdbpd.query, qdbd_connection, q)
+    assert len(result) == row_count
+    assert list(result.columns) == [column_name]
