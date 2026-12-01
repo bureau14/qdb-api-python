@@ -406,7 +406,8 @@ def test_shuffled_columns(
     qdbpd_write_fn(df, qdbd_connection, t, infer_types=True)
 
 
-def test_regression_sc11057(qdbd_connection, table_name):
+@conftest.override_cluster_endpoints()
+def test_regression_sc11057(qdbd_connection, native_connection, table_name):
     """
     Our query results (apparently) return datetime64 arrays with a itemsize of 8,
     but a stride size of 16 -- i.e. every other item is "skipped".
@@ -431,7 +432,7 @@ def test_regression_sc11057(qdbd_connection, table_name):
     df = pd.DataFrame(data=data, index=idx)
 
     qdbpd.write_dataframe(
-        df, qdbd_connection, table_name, create=True, infer_types=True
+        df, native_connection, table_name, create=True, infer_types=True
     )
 
     q = 'select $timestamp, record_timestamp, unique_tagname from "{}"'.format(
@@ -441,17 +442,22 @@ def test_regression_sc11057(qdbd_connection, table_name):
     df_ = df_.groupby("unique_tagname").last().set_index("$timestamp")
 
     qdbpd.write_dataframe(
-        df_, qdbd_connection, "{}_out".format(table_name), create=True, infer_types=True
+        df_,
+        native_connection,
+        "{}_out".format(table_name),
+        create=True,
+        infer_types=True,
     )
 
     result = qdbpd.read_dataframe(
-        qdbd_connection, qdbd_connection.table("{}_out".format(table_name))
+        native_connection, native_connection.table("{}_out".format(table_name))
     )
 
     _assert_df_equal(df_, result)
 
 
-def test_regression_sc11084(qdbd_connection, table_name):
+@conftest.override_cluster_endpoints()
+def test_regression_sc11084(qdbd_connection, native_connection, table_name):
     """
     This test validates that, if one array starts with a significant amount of
     NULL values, it works properly. This addresses a bug that our "probe_mask" function
@@ -469,7 +475,7 @@ def test_regression_sc11084(qdbd_connection, table_name):
 
     df = pd.DataFrame(data=data, index=idx)
     qdbpd.write_dataframe(
-        df, qdbd_connection, table_name, create=True, infer_types=True
+        df, native_connection, table_name, create=True, infer_types=True
     )
 
     df_ = qdbpd.query(
