@@ -313,12 +313,27 @@ class RestCluster:
         ...     for batch in batches:
         ...         process(batch["price"])
         """
+        with self.stream_query_arrow(query, batch_size=batch_size) as batches:
+            yield (
+                {
+                    name: _masked_array(column)
+                    for name, column in zip(batch.schema.names, batch.columns)
+                }
+                for batch in batches
+            )
+
+    @contextmanager
+    def stream_query_arrow(
+        self, query: str, *, batch_size: int = 2048
+    ) -> Iterator[Iterator[pa.RecordBatch]]:
+        """Stream nonempty Arrow record batches containing query results."""
         if not self.is_open():
             raise InvalidHandleError("REST connection is closed")
         if not isinstance(batch_size, int):
             raise TypeError("batch_size must be an integer")
         if batch_size <= 0:
             raise InvalidArgumentError("REST batch_size must be positive")
+
         with self._post_query(query, batch_size) as response:
             chunks = response.iter_raw()
             source = io.BufferedReader(_ArrowInput(chunks))
@@ -330,20 +345,35 @@ class RestCluster:
 _fixed_width_dtypes = {pa.int64(): np.dtype("int64"), pa.float64(): np.dtype("float64")}
 
 
+def _normalize_query_batch(batch: pa.RecordBatch) -> pa.RecordBatch:
+    """Decode dictionaries and standardize timestamps before yielding to query consumers."""
+    original_schema = batch.schema
+    schema = original_schema
+    columns = batch.columns
+    for i, field in enumerate(schema):
+        array = columns[i]
+        if pa.types.is_dictionary(array.type):
+            # A valid dictionary index can point to a null value.
+            array = array.dictionary_decode()
+        if pa.types.is_timestamp(array.type) and array.type != pa.timestamp("ns"):
+            # Scale valid timestamps only. Null slots can contain arbitrary bits.
+            array = array.cast(pa.timestamp("ns"), safe=True)
+        if array.type != field.type:
+            columns[i] = array
+            schema = schema.set(i, field.with_type(array.type))
+    if schema is original_schema:
+        return batch
+    return pa.RecordBatch.from_arrays(columns, schema=schema)
+
+
 def _masked_array(array: pa.Array) -> MaskedArrayAny:
     """Convert an Arrow column to a NumPy masked array, masking only null rows."""
-    if pa.types.is_dictionary(array.type):
-        # A valid dictionary index can point to a null value.
-        array = array.dictionary_decode()
     dtype = array.type
     # NumPy needs one boolean per row, so expand Arrow's bit-packed null mask.
     # A valid NaN stays unmasked.
     mask = array.is_null(nan_is_null=False).to_numpy(zero_copy_only=False)
     numpy_dtype: Optional[np.dtype]
     if pa.types.is_timestamp(dtype):
-        if dtype.unit != "ns":
-            # Scale only valid timestamps. Null slots can contain arbitrary bits.
-            array = array.cast(pa.timestamp("ns", tz=dtype.tz), safe=True)
         numpy_dtype = np.dtype("datetime64[ns]")
     else:
         numpy_dtype = _fixed_width_dtypes.get(dtype)
@@ -376,13 +406,10 @@ def _stream_batches(
     reader: pa.RecordBatchReader,
     response: httpx.Response,
     chunks: Iterator[bytes],
-) -> Iterator[Dict[str, MaskedArrayAny]]:
+) -> Iterator[pa.RecordBatch]:
     for batch in reader:
         if batch.num_rows:
-            yield {
-                name: _masked_array(column)
-                for name, column in zip(batch.schema.names, batch.columns)
-            }
+            yield _normalize_query_batch(batch)
     # Arrow stops at its marker. Finish an explicitly framed HTTP body
     # so HTTPX checks its terminator and can reuse the socket.
     headers = response.headers

@@ -1049,6 +1049,26 @@ def write_arrays(
     return ret
 
 
+def _query_index_position(names: Iterable[str], index: Union[str, int]) -> int:
+    if isinstance(index, str):
+        for position, name in enumerate(names):
+            if name == index:
+                # Resolve the name to the offset of its first matching column.
+                return position
+        raise KeyError(
+            "Unable to resolve index column: column not found in results: {}".format(
+                index
+            )
+        )
+    if not isinstance(index, int):
+        raise TypeError(
+            "Unable to resolve index column: unrecognized type {}: {}".format(
+                type(index), index
+            )
+        )
+    return index
+
+
 def _xform_query_results(
     xs: Sequence[Tuple[str, MaskedArrayAny]],
     index: Optional[Union[str, int]],
@@ -1081,27 +1101,7 @@ def _xform_query_results(
 
         return _xform_query_results(xs_, "$index", dict, offset=offset)
 
-    if isinstance(index, str):
-        for i in range(len(xs)):
-            (cname, _) = xs[i]
-            if cname == index:
-                # Now we know that this column has offset `i`,
-                # recurse with that offset
-                return _xform_query_results(xs, i, dict, offset=offset)
-
-        raise KeyError(
-            "Unable to resolve index column: column not found in results: {}".format(
-                index
-            )
-        )
-
-    if not isinstance(index, int):
-        raise TypeError(
-            "Unable to resolve index column: unrecognized type {}: {}".format(
-                type(index), index
-            )
-        )
-
+    index = _query_index_position((name for name, _ in xs), index)
     assert isinstance(xs, list)
     idx = xs[index][1]
     del xs[index]
