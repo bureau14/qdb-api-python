@@ -326,7 +326,7 @@ class RestCluster:
     def stream_query_arrow(
         self, query: str, *, batch_size: int = 2048
     ) -> Iterator[Iterator[pa.RecordBatch]]:
-        """Yield Arrow query batches with dictionaries decoded and timestamps in timezone-free nanoseconds."""
+        """Stream nonempty Arrow record batches containing query results."""
         if not self.is_open():
             raise InvalidHandleError("REST connection is closed")
         if not isinstance(batch_size, int):

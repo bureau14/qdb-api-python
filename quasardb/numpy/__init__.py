@@ -1050,22 +1050,23 @@ def write_arrays(
 
 
 def _query_index_position(names: Iterable[str], index: Union[str, int]) -> int:
-    if isinstance(index, int):
-        return index
     if isinstance(index, str):
         for position, name in enumerate(names):
             if name == index:
+                # Resolve the name to the offset of its first matching column.
                 return position
         raise KeyError(
             "Unable to resolve index column: column not found in results: {}".format(
                 index
             )
         )
-    raise TypeError(
-        "Unable to resolve index column: unrecognized type {}: {}".format(
-            type(index), index
+    if not isinstance(index, int):
+        raise TypeError(
+            "Unable to resolve index column: unrecognized type {}: {}".format(
+                type(index), index
+            )
         )
-    )
+    return index
 
 
 def _xform_query_results(
@@ -1183,6 +1184,7 @@ def stream_query(
     ... ):
     ...     process(idx, cols)
     """
+    # Sanitize batch_size
     if batch_size is None:
         batch_size = 2**16
     elif not isinstance(batch_size, int):

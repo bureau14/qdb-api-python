@@ -41,7 +41,7 @@ from quasardb.quasardb import Cluster, Table, Writer
 from quasardb.typing import ClusterConnection, DType, MaskedArrayAny, Range, RangeSet
 
 if TYPE_CHECKING:
-    import pyarrow as pa
+    import pyarrow as pa  # type: ignore[import-untyped]
 
 logger = logging.getLogger("quasardb.pandas")
 
@@ -179,34 +179,36 @@ def _arrow_query_frame(
     """Normalize REST columns, convert the batch to pandas, and assign its query index."""
     # Keep PyArrow optional for callers using the native pandas adapter.
     import pyarrow as pa
-    import pyarrow.compute as pc
+    import pyarrow.compute as pc  # type: ignore[import-untyped]
 
-    # Keep the first position and last value of duplicate column names,
-    # just as the REST dictionary reader does.
     columns = {}
 
+    # Match the masked-array results for trailing NULs in text and untyped NULLs.
     for name, array in zip(batch.schema.names, batch.columns):
-        # Conform arrow results shape to whats expected from masked arrays
         if array.type in (pa.string(), pa.large_string()):
             array = pc.utf8_rtrim(array, characters="\x00")
         elif pa.types.is_null(array.type):
             array = array.cast(pa.float64())
         columns[name] = array
-    frame = pa.table(columns).to_pandas(ignore_metadata=True)
+    frame = pa.table(columns).to_pandas()
 
+    # Match pandas dtype inference and the masked reader's NaN sentinel.
     for name, column in columns.items():
         series = frame[name]
         if (
             column.type in (pa.string(), pa.large_string())
             and (series.dtype != string_dtype or column.null_count == len(column))
         ) or (series.dtype == object and column.null_count):
-            # Reapply pandas inference and the masked reader's NaN sentinel.
             frame[name] = series.to_numpy(dtype=object, na_value=np.nan)
 
     if index is None:
         frame.index = pd.Index(np.arange(offset, offset + len(frame)), name="$index")
     else:
         name = list(columns)[qdbnp._query_index_position(columns, index)]
+        if columns[name].null_count:
+            raise ValueError(
+                "Invalid index: null values detected. An index is never allowed to have null values."
+            )
         row_index = pd.Index(frame.pop(name), name=index)
         if not len(frame.columns):
             # The standard frame constructor gives an index-only result an empty RangeIndex.
@@ -264,6 +266,7 @@ def stream_query(
     >>> for df in qdbpd.stream_query(conn, "SELECT * FROM my_table"):
     ...     process(df)
     """
+    # Prefer a cluster-provided Arrow stream if available over numpy's masked arrays.
     stream_query_arrow = getattr(cluster, "stream_query_arrow", None)
     if stream_query_arrow:
         if batch_size is None:

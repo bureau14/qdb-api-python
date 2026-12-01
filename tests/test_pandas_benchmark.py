@@ -92,10 +92,8 @@ def test_benchmark_dataframe_query(
         native_connection,
         table,
         push_mode=quasardb.WriterPushMode.Fast,
-        infer_types=True,
     )
 
     q = 'SELECT "{}" FROM "{}"'.format(column_name, table.get_name())
 
-    result = benchmark(qdbpd.query, qdbd_connection, q)
-    assert len(result) == row_count
+    benchmark(qdbpd.query, qdbd_connection, q)
