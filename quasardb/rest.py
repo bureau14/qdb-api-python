@@ -293,7 +293,8 @@ class RestCluster:
         batch_size : int, optional
             Maximum number of rows per batch. Defaults to 2048. The REST server
             accepts integers from 2048 through 65536, inclusive. Any batch may
-            contain fewer rows than requested.
+            contain fewer rows than requested. With batch_size=0
+            raises InvalidArgumentError before sending the query
 
         Returns
         -------

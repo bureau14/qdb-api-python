@@ -204,8 +204,9 @@ def stream_query(
     batch_size : optional[int]
       The maximum number of rows per yielded DataFrame. If unset, uses 2^16
       (65536) rows as batch size by default. Native clusters fill each DataFrame
-      except the last. A value of 0 disables native batching and yields the
-      entire result as a single DataFrame. The REST server accepts integer batch sizes
+      except the last. With batch_size=0, native connections yield the entire
+      result as one DataFrame and REST connections raise InvalidArgumentError.
+      The REST server accepts integer batch sizes
       from 2048 through 65536 rows, inclusive. Any DataFrame may contain fewer
       rows than requested.
 
