@@ -347,22 +347,22 @@ _fixed_width_dtypes = {pa.int64(): np.dtype("int64"), pa.float64(): np.dtype("fl
 
 def _normalize_query_batch(batch: pa.RecordBatch) -> pa.RecordBatch:
     """Decode dictionaries and standardize timestamps before yielding to query consumers."""
-    original_schema = batch.schema
-    schema = original_schema
-    columns = batch.columns
-    for i, field in enumerate(schema):
-        array = columns[i]
+    if batch.num_columns == 0:
+        # Rebuilding from an empty list of arrays loses the batch's row count.
+        return batch
+
+    fields = []
+    columns = []
+    for field, array in zip(batch.schema, batch.columns):
         if pa.types.is_dictionary(array.type):
             # A valid dictionary index can point to a null value.
             array = array.dictionary_decode()
         if pa.types.is_timestamp(array.type) and array.type != pa.timestamp("ns"):
             # Scale valid timestamps only. Null slots can contain arbitrary bits.
             array = array.cast(pa.timestamp("ns"), safe=True)
-        if array.type != field.type:
-            columns[i] = array
-            schema = schema.set(i, field.with_type(array.type))
-    if schema is original_schema:
-        return batch
+        columns.append(array)
+        fields.append(field.with_type(array.type))
+    schema = pa.schema(fields, metadata=batch.schema.metadata)
     return pa.RecordBatch.from_arrays(columns, schema=schema)
 
 
