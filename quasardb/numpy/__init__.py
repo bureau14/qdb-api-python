@@ -1163,8 +1163,9 @@ def stream_query(
     batch_size : optional[int]
       The maximum number of rows per yielded batch. If unset, uses 2^16 (65536)
       rows as batch size by default. Native clusters fill each batch except the
-      last. A value of 0 disables native batching and yields the entire result
-      as a single batch. The REST server accepts integer batch sizes from 2048
+      last. With batch_size=0, native connections yield the entire
+      result as one batch and REST connections raise InvalidArgumentError.
+      The REST server accepts integer batch sizes from 2048
       through 65536 rows, inclusive, and may return fewer rows in any batch.
 
     Returns:

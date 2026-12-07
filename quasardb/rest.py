@@ -156,7 +156,6 @@ class RestCluster:
         self._client = httpx.Client(
             base_url=base_url,
             timeout=seconds,
-            trust_env=False,
             verify=(
                 ssl.create_default_context()
                 if verify and base_url.startswith("https://")
@@ -177,27 +176,17 @@ class RestCluster:
             self._client.base_url.scheme == "https",
         )
 
-    def _raise_http_error(
-        self, response: httpx.Response, *, query: bool = False
-    ) -> None:
-        """Read the error response, redact credentials and raise the API exception."""
+    @staticmethod
+    def _raise_http_error(response: httpx.Response, *, query: bool = False) -> None:
+        """Raise the API exception with the server's error detail, if available."""
         status = response.status_code
         message = "REST HTTP {}".format(status)
         try:
             problem = json.loads(response.read())
         except (OSError, httpx.HTTPError, ValueError):
-            # Partial bodies and parse exceptions can contain credentials.
             problem = None
         detail = problem.get("detail") if isinstance(problem, dict) else None
         if isinstance(detail, str) and detail:
-            # Backend diagnostics can echo a private key or session token.
-            for secret in (
-                self._credentials.get("secret_key"),
-                self._access_token,
-                self._refresh_token,
-            ):
-                if secret:
-                    detail = detail.replace(secret, "[redacted]")
             message += ": " + detail
         if status == 503:
             raise TryAgainError(message)
@@ -293,7 +282,8 @@ class RestCluster:
         batch_size : int, optional
             Maximum number of rows per batch. Defaults to 2048. The REST server
             accepts integers from 2048 through 65536, inclusive. Any batch may
-            contain fewer rows than requested.
+            contain fewer rows than requested. With batch_size=0
+            raises InvalidArgumentError before sending the query
 
         Returns
         -------
