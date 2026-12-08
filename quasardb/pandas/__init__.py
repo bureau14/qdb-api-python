@@ -182,10 +182,11 @@ def _arrow_query_frame(
     import pyarrow.compute as pc  # type: ignore[import-untyped]
 
     columns = {}
+    text_types = (pa.string(), pa.large_string())
 
     # Match the masked-array results for trailing NULs in text and untyped NULLs.
     for name, array in zip(batch.schema.names, batch.columns):
-        if array.type in (pa.string(), pa.large_string()):
+        if array.type in text_types:
             array = pc.utf8_rtrim(array, characters="\x00")
         elif pa.types.is_null(array.type):
             array = array.cast(pa.float64())
@@ -194,11 +195,14 @@ def _arrow_query_frame(
 
     # Match pandas dtype inference and the masked reader's NaN sentinel.
     for name, column in columns.items():
+        is_text = column.type in text_types
+        null_count = column.null_count
+        if not is_text and null_count == 0:
+            continue
         series = frame[name]
         if (
-            column.type in (pa.string(), pa.large_string())
-            and (series.dtype != string_dtype or column.null_count == len(column))
-        ) or (series.dtype == object and column.null_count):
+            is_text and (series.dtype != string_dtype or null_count == len(column))
+        ) or (series.dtype == object and null_count):
             frame[name] = series.to_numpy(dtype=object, na_value=np.nan)
 
     if index is None:
