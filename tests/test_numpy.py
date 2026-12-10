@@ -611,27 +611,36 @@ def _prepare_query_test(array_with_index_and_table, qdbd_connection):
     return (data, index, col, q)
 
 
-def test_query_valid_results(array_with_index_and_table, qdbd_connection):
+@conftest.override_cluster_endpoints()
+def test_query_valid_results(
+    array_with_index_and_table, qdbd_connection, native_connection
+):
     (data, index, col, q) = _prepare_query_test(
-        array_with_index_and_table, qdbd_connection
+        array_with_index_and_table, native_connection
     )
 
     (idx, res) = qdbnp.query(qdbd_connection, q, index="$timestamp")
     assert_indexed_arrays_equal((index, data), (idx, res[0]))
 
 
-def test_query_unknown_index(array_with_index_and_table, qdbd_connection):
+@conftest.override_cluster_endpoints()
+def test_query_unknown_index(
+    array_with_index_and_table, qdbd_connection, native_connection
+):
     (data, index, col, q) = _prepare_query_test(
-        array_with_index_and_table, qdbd_connection
+        array_with_index_and_table, native_connection
     )
 
     with pytest.raises(KeyError):
         qdbnp.query(qdbd_connection, q, index="fooasbsdaog")
 
 
-def test_query_iota_index(array_with_index_and_table, qdbd_connection):
+@conftest.override_cluster_endpoints()
+def test_query_iota_index(
+    array_with_index_and_table, qdbd_connection, native_connection
+):
     (data, index, col, q) = _prepare_query_test(
-        array_with_index_and_table, qdbd_connection
+        array_with_index_and_table, native_connection
     )
 
     # Simple test which just ensures when no explicit index is provided,
@@ -643,10 +652,13 @@ def test_query_iota_index(array_with_index_and_table, qdbd_connection):
     assert np.all(idx_ == 1)
 
 
+@conftest.override_cluster_endpoints()
 @conftest.override_sparsify("partial")
-def test_query_masked_index(array_with_index_and_table, qdbd_connection):
+def test_query_masked_index(
+    array_with_index_and_table, qdbd_connection, native_connection
+):
     (data, index, col, q) = _prepare_query_test(
-        array_with_index_and_table, qdbd_connection
+        array_with_index_and_table, native_connection
     )
 
     with pytest.raises(ValueError):
@@ -654,6 +666,7 @@ def test_query_masked_index(array_with_index_and_table, qdbd_connection):
         qdbnp.query(qdbd_connection, q, index=col)
 
 
+@conftest.override_cluster_endpoints()
 def test_query_empty_result(array_with_index_and_table, qdbd_connection):
     (ctype, dtype, data, index, table) = array_with_index_and_table
 
@@ -664,6 +677,7 @@ def test_query_empty_result(array_with_index_and_table, qdbd_connection):
     assert len(res) == len(idx)
 
 
+@conftest.override_cluster_endpoints()
 @conftest.override_sparsify("none")
 @conftest.override_cdtypes([np.dtype("int64"), np.dtype("float64")])
 def test_query_insert(array_with_index_and_table, qdbd_connection):
@@ -681,8 +695,11 @@ def test_query_insert(array_with_index_and_table, qdbd_connection):
     assert len(res) == len(idx)
 
 
-def test_regression_sc10919_sc10933(qdbd_connection, table_name, start_date, row_count):
-    t = qdbd_connection.table(table_name)
+@conftest.override_cluster_endpoints()
+def test_regression_sc10919_sc10933(
+    qdbd_connection, native_connection, table_name, start_date, row_count
+):
+    t = native_connection.table(table_name)
 
     # Specific regresion test used in Python user guide / API documentation
     cols = [
@@ -706,12 +723,15 @@ def test_regression_sc10919_sc10933(qdbd_connection, table_name, start_date, row
         "volume": np.random.randint(10000, 20000, row_count),
     }
 
-    qdbnp.write_arrays(data, qdbd_connection, t, index=idx, infer_types=False)
+    qdbnp.write_arrays(data, native_connection, t, index=idx, infer_types=False)
 
     # Retrieve just a single column, so that we know for sure we didn't
     # accidentally insert all null values.
     q = 'SELECT open FROM "{}"'.format(table_name)
-    (idx, (res)) = qdbnp.query(qdbd_connection, q)
+    result_index, (open_prices,) = qdbnp.query(qdbd_connection, q)
+    assert_indexed_arrays_equal(
+        (np.arange(row_count), data["open"]), (result_index, open_prices)
+    )
 
 
 def test_regression_sc11333(qdbd_connection, table_name, start_date, row_count):
