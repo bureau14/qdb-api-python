@@ -1,7 +1,13 @@
-import logging
-from typing import Dict, Optional
+from __future__ import annotations
 
-from quasardb.quasardb import Cluster, Table
+import logging
+from typing import TYPE_CHECKING, Dict, Optional, Union
+
+from quasardb.quasardb import Table
+from quasardb.typing import ClusterConnection
+
+if TYPE_CHECKING:
+    from quasardb.rest import RestTable
 
 logger = logging.getLogger("quasardb.table_cache")
 
@@ -43,14 +49,12 @@ def store(table: Table, table_name: Optional[str] = None) -> Table:
     return table
 
 
-def lookup(table_name: str, conn: Cluster) -> Table:
-    """
-    Retrieves table from _cache if already exists. If it does not exist,
-    looks up the table from `conn` and puts it in the cache.
-
-    If `force_retrieve_metadata` equals True, we will ensure that the table's
-    metadata is
-    """
+def lookup(table_name: str, conn: ClusterConnection) -> Union[Table, RestTable]:
+    """Resolve a table name, caching native table handles."""
+    rest_cluster = getattr(conn, "_rest_cluster", None)
+    if rest_cluster is not None:
+        # A name alone cannot identify a REST handle across connections.
+        return rest_cluster.table(table_name)
     if exists(table_name):
         return _cache[table_name]
 

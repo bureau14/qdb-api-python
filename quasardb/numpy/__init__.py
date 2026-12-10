@@ -32,6 +32,7 @@ import logging
 import time
 import warnings
 from typing import (
+    TYPE_CHECKING,
     Any,
     AsyncGenerator,
     Dict,
@@ -58,10 +59,16 @@ from quasardb.typing import (
     RangeSet,
 )
 
+if TYPE_CHECKING:
+    from quasardb.rest import RestTable, RestWriter
+
 logger = logging.getLogger("quasardb.numpy")
 
 
 TableLike = Union[str, Table]
+_WriteTable = Union[Table, "RestTable"]
+_WriteTableLike = Union[str, _WriteTable]
+_WriteWriter = Union[Writer, "RestWriter"]
 IndexedMaskedArrays = Tuple[NDArrayTime, Dict[str, MaskedArrayAny]]
 
 
@@ -760,10 +767,29 @@ def stream_arrays(
             yield _reader_batch_to_arrays(batch)
 
 
+def _resolve_write_table(
+    table: _WriteTableLike, cluster: ClusterConnection
+) -> _WriteTable:
+    """Resolve names and bind REST handles to the write connection."""
+    if isinstance(table, str):
+        return table_cache.lookup(table, cluster)
+
+    rest_cluster = getattr(cluster, "_rest_cluster", None)
+    if rest_cluster is None:
+        return table
+
+    from quasardb.rest import RestTable
+
+    # Pandas and NumPy can reuse the loaded schema on a handle from this session.
+    if isinstance(table, RestTable) and table._cluster is rest_cluster:
+        return table
+    return table_cache.lookup(table.get_name(), cluster)
+
+
 def write_arrays(
     data: Any,
-    cluster: quasardb.Cluster,
-    table: Optional[Union[str, Table]] = None,
+    cluster: ClusterConnection,
+    table: Optional[_WriteTableLike] = None,
     *,
     dtype: Optional[
         Union[DType, Dict[str, Optional[DType]], List[Optional[DType]]]
@@ -778,14 +804,19 @@ def write_arrays(
     deduplicate: Union[bool, str, List[str]] = False,
     deduplication_mode: str = "drop",
     infer_types: bool = True,
-    writer: Optional[Writer] = None,
+    writer: Optional[_WriteWriter] = None,
     write_through: bool = True,
     retries: Union[int, quasardb.RetryOptions] = 3,
     # We accept additional kwargs that will be passed through the writer.push() methods
     **kwargs: Any,
-) -> List[Table]:
+) -> List[_WriteTable]:
     """
     Write multiple aligned numpy arrays to a table.
+
+    REST writes split each table's rows into requests of at most 64 MiB.
+    A request can commit before a later request fails. An ambiguous write
+    failure propagates without replay. REST writes reject truncate and
+    native-only options such as custom retry settings.
 
     Parameters:
     -----------
@@ -907,6 +938,14 @@ def write_arrays(
       retry behavior.
     """
 
+    # Both transports share one preparation and submission flow.
+    #
+    # 1. Normalize the public options, including the legacy push mode flags.
+    # 2. Choose a batch container that accepts the normalized arrays.
+    # 3. Resolve each table before preparing its columns in schema order.
+    # 4. Submit the prepared batch through the writer for this connection.
+
+    # 1. Normalize public options.
     if table:
         logger.debug("table explicitly provided, assuming single-table write")
         data = [(table, data)]
@@ -954,18 +993,28 @@ def write_arrays(
     if not push_mode:
         push_mode = quasardb.WriterPushMode.Transactional
 
-    # Create batch column info from dataframe
+    # 2. Choose a batch container.
     if writer is None:
         writer = cluster.writer()
 
-    ret: List[Table] = []
-    n_rows = 0
-    push_data = quasardb.WriterData()
+    rest_cluster = getattr(cluster, "_rest_cluster", None)
+    if rest_cluster is None:
+        push_data = quasardb.WriterData()
+    else:
+        from quasardb.rest import RestWriter, _RestWriterData
 
+        if not isinstance(writer, RestWriter) or writer._cluster is not rest_cluster:
+            raise quasardb.InvalidArgumentError(
+                "REST writes require a writer from this connection"
+            )
+        push_data = _RestWriterData()
+
+    ret: List[_WriteTable] = []
+    n_rows = 0
+
+    # 3. Prepare the columns in schema order.
     for table_, data_ in data:
-        # Acquire reference to table_ if string is provided
-        if isinstance(table_, str):
-            table_ = table_cache.lookup(table_, cluster)
+        table_ = _resolve_write_table(table_, cluster)
 
         cinfos = [(x.name, x.type) for x in table_.list_columns()]
         dtype_ = _coerce_dtype(dtype, cinfos)
@@ -1024,20 +1073,17 @@ def write_arrays(
         n_rows += len(index_)
         ret.append(table_)
 
-    retries = _coerce_retries(retries)
-
-    # By default, we push all additional kwargs to the writer.push() function. This allows transparent propagation
-    # arguments.
-    #
-    # The initial use case was that so we can add additional parameters for test mocks, e.g. `mock_failures` so that
-    # we can validate the retry functionality.
+    # 4. Submit the prepared batch.
+    # The writer owns transport-specific options, including native failure simulation.
     push_kwargs = kwargs
     push_kwargs["deduplicate"] = deduplicate
     push_kwargs["deduplication_mode"] = deduplication_mode
-    push_kwargs["write_through"] = write_through
-    push_kwargs["retries"] = retries
     push_kwargs["push_mode"] = push_mode
-    if truncate_range:
+    push_kwargs["write_through"] = write_through
+    push_kwargs["retries"] = (
+        _coerce_retries(retries) if rest_cluster is None else retries
+    )
+    if truncate_range or (rest_cluster is not None and truncate_range is not None):
         push_kwargs["range"] = truncate_range
 
     logger.debug("pushing %d rows", n_rows)

@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 import logging
+from time import monotonic, sleep
 import numpy as np
 import numpy.ma as ma
 import pandas as pd
@@ -141,12 +142,15 @@ def test_dataframe_can_read_ranges(
     assert df5.shape[0] == (row_count / 4) * 3
 
 
-def test_write_dataframe(qdbpd_write_fn, df_with_table, qdbd_connection):
+@conftest.override_cluster_endpoints()
+def test_write_dataframe(
+    qdbpd_write_fn, df_with_table, qdbd_connection, native_connection
+):
     (ctype, dtype, df, table) = df_with_table
 
     # We always need to infer
     qdbpd_write_fn(df, qdbd_connection, table, infer_types=True)
-    res = qdbpd.read_dataframe(qdbd_connection, table)
+    res = qdbpd.read_dataframe(native_connection, table)
 
     _assert_df_equal(df, res)
 
@@ -280,28 +284,29 @@ def test_write_dataframe_push_truncate(qdbpd_write_fn, qdbd_connection, df_with_
     _assert_df_equal(df1, df2)
 
 
+@conftest.override_cluster_endpoints()
+@conftest.override_sparsify("none")
 def test_write_dataframe_deduplicate(
-    qdbpd_write_fn, qdbd_connection, df_with_table, deduplicate
+    qdbpd_write_fn, qdbd_connection, native_connection, df_with_table, deduplicate
 ):
+    # Read through the backend to verify the selected writer stored one copy.
+    #
+    # 1. Seed the table with deduplication disabled.
+    # 2. Submit the same frame so each row matches a stored row.
+    # 3. Verify that drop mode left the stored frame intact.
     (_, _, df1, table) = df_with_table
 
-    # Main validation:
-    # 1. write once, no deduplication
-    # 2. write again, with deduplication
-    # 3. read data again
-    #
-    # data from step 3 should be identical to the input dataframe, as all data
-    # should be deduplicated upon insertion.
-
-    # Ensures that we can do a full-circle write and read of a dataframe
+    # 1. Seed the table.
     qdbpd_write_fn(
         df1, qdbd_connection, table, deduplicate=False, deduplication_mode="drop"
     )
+    # 2. Submit the same frame.
     qdbpd_write_fn(
         df1, qdbd_connection, table, deduplicate=deduplicate, deduplication_mode="drop"
     )
 
-    df2 = qdbpd.read_dataframe(qdbd_connection, table)
+    # 3. Verify the stored frame.
+    df2 = qdbpd.read_dataframe(native_connection, table)
 
     _assert_df_equal(df1, df2)
 
@@ -326,19 +331,63 @@ def test_write_dataframe_create_table_twice(
     qdbpd_write_fn(df, qdbd_connection, table, create=True)
 
 
+@conftest.override_cluster_endpoints()
+@conftest.override_sparsify("none")
 def test_write_dataframe_create_table_with_shard_size(
-    qdbpd_write_fn, qdbd_connection, gen_df, table_name
+    qdbpd_write_fn, qdbd_connection, native_connection, gen_df, table_name
 ):
+    # Reuse the returned handle on a create conflict. The native metadata
+    # and rows verify that the conflict left the original table intact.
     (_, _, df1) = gen_df
-    table = qdbd_connection.ts(table_name)
-
-    qdbpd_write_fn(
-        df1, qdbd_connection, table, create=True, shard_size=timedelta(weeks=4)
+    shard_size = timedelta(weeks=4)
+    [table] = qdbpd_write_fn(
+        df1, qdbd_connection, table_name, create=True, shard_size=shard_size
     )
+    qdbpd_write_fn(df1, qdbd_connection, table, create=True, deduplicate=True)
 
-    df2 = qdbpd.read_dataframe(qdbd_connection, table)
+    native_table = native_connection.table(table_name)
+    assert native_table.get_shard_size() == shard_size
+    df2 = qdbpd.read_dataframe(native_connection, native_table)
 
     _assert_df_equal(df1, df2)
+
+
+@conftest.override_cluster_endpoints()
+def test_write_dataframes_with_different_schemas(
+    qdbd_connection, native_connection, table_name, push_mode
+):
+    # Each table needs a separate Arrow schema. Both frames share an unsorted
+    # timezone-aware index to exercise timestamp normalization in the writer.
+    numbers_name, text_name = table_name + "_numbers", table_name + "_text"
+    index = pd.DatetimeIndex(
+        ["2026-01-02T00:00:00.000000123Z", "2026-01-01T00:00:00.000000456Z"],
+        name="$timestamp",
+    )
+    numbers = pd.DataFrame({"n": [5, 6]}, index=index)
+    strings = pd.DataFrame({"s": ["é", "東京"]}, index=index)
+    text_table = qdbd_connection.table(text_name)
+    result = qdbpd.write_dataframes(
+        [(numbers_name, numbers), (text_table, strings)],
+        qdbd_connection,
+        create=True,
+        push_mode=push_mode,
+    )
+    assert [table.get_name() for table in result] == [numbers_name, text_name]
+    assert result[1] is text_table
+
+    for name, df in [(numbers_name, numbers), (text_name, strings)]:
+        table = native_connection.table(name)
+        result_df = qdbpd.read_dataframe(native_connection, table)
+        if push_mode == quasardb.WriterPushMode.Async:
+            # Acknowledgement can arrive before an async batch becomes readable.
+            deadline = monotonic() + 15
+            while len(result_df) < len(df) and monotonic() < deadline:
+                sleep(0.1)
+                result_df = qdbpd.read_dataframe(native_connection, table)
+        expected = df.sort_index().tz_convert(None)
+        _assert_df_equal(expected, result_df)
+        for column in expected.columns:
+            assert result_df[column].tolist() == expected[column].tolist()
 
 
 @conftest.override_cluster_endpoints()

@@ -18,9 +18,13 @@ from typing import (
     Dict,
     Generator,
     Iterator,
+    List,
     Optional,
+    Sequence,
+    Tuple,
+    Union,
 )
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import numpy as np
 
@@ -33,19 +37,52 @@ except ImportError as exc:
     ) from exc
 
 from .quasardb import (
+    AliasAlreadyExistsError,
+    AliasNotFoundError,
+    ColumnInfo,
+    ColumnType,
     Error,
+    IncompatibleTypeError,
     InvalidArgumentError,
     InvalidHandleError,
     InvalidQueryError,
     Options,
+    RetryOptions,
     TryAgainError,
+    WriterPushMode,
 )
-from .typing import MaskedArrayAny
+from .typing import MaskedArrayAny, NDArrayTime
 
 if TYPE_CHECKING:
     from typing_extensions import Buffer
 
 logger = logging.getLogger(__name__)
+
+_ARROW_STREAM = "application/vnd.apache.arrow.stream"
+# The REST server caps the complete ingest request body at 64 MiB.
+_MAX_ROWS_BODY_BYTES = 64 * 1024 * 1024
+_COLUMN_TYPES = {
+    "blob": ColumnType.Blob,
+    "double": ColumnType.Double,
+    "int64": ColumnType.Int64,
+    "string": ColumnType.String,
+    "symbol": ColumnType.Symbol,
+    "timestamp": ColumnType.Timestamp,
+}
+_COLUMN_NAMES = {column_type: name for name, column_type in _COLUMN_TYPES.items()}
+_ARROW_TYPES = {
+    ColumnType.Blob: pa.binary(),
+    ColumnType.Double: pa.float64(),
+    ColumnType.Int64: pa.int64(),
+    ColumnType.String: pa.string(),
+    ColumnType.Symbol: pa.string(),
+    ColumnType.Timestamp: pa.timestamp("ns"),
+}
+_PUSH_MODES = {
+    WriterPushMode.Async: "async",
+    WriterPushMode.Fast: "fast",
+    WriterPushMode.Transactional: "transactional",
+}
 
 
 class _ArrowInput(io.RawIOBase):
@@ -343,6 +380,18 @@ class RestCluster:
     def uri(self) -> str:
         return self._uri
 
+    @property
+    def _rest_cluster(self) -> RestCluster:
+        # Pool sessions forward attributes to the underlying connection.
+        return self
+
+    def table(self, name: str) -> RestTable:
+        """Return a table handle whose schema is loaded on demand."""
+        return RestTable(self, name)
+
+    def writer(self) -> RestWriter:
+        return RestWriter(self)
+
     @asynccontextmanager
     async def stream_query_async(
         self, query: str, *, batch_size: int = 2048
@@ -450,6 +499,235 @@ class RestCluster:
                     yield batch
 
             yield stack.enter_context(closing(iterate()))
+
+
+class RestTable:
+    def __init__(self, cluster: RestCluster, name: str) -> None:
+        self._cluster = cluster
+        self._name = name
+        self._columns: Optional[List[ColumnInfo]] = None
+
+    def get_name(self) -> str:
+        return self._name
+
+    def list_columns(self) -> List[ColumnInfo]:
+        """Return the data columns in the order used for positional writes."""
+        if self._columns is None:
+            path = "tables/" + quote(self._name, safe="")
+            with self._cluster._request("GET", path) as response:
+                if response.status_code == 404:
+                    raise AliasNotFoundError(self._name)
+                if not response.is_success:
+                    self._cluster._raise_http_error(response)
+                columns = response.read()
+            # The REST schema includes the implicit index. Native list_columns
+            # exposes only data columns, in their positional write order.
+            self._columns = [
+                ColumnInfo(
+                    _COLUMN_TYPES[col["type"]], col["name"], col.get("symtable", "")
+                )
+                for col in json.loads(columns)["columns"]
+                if col["name"] != "$timestamp"
+            ]
+        return self._columns.copy()
+
+    def create(
+        self,
+        columns: Sequence[ColumnInfo],
+        shard_size: datetime.timedelta = datetime.timedelta(days=1),
+    ) -> None:
+        """Create the table, raising AliasAlreadyExistsError on a conflict."""
+        payload_columns = []
+        for column in columns:
+            info = {"name": column.name, "type": _COLUMN_NAMES[column.type]}
+            if column.type == ColumnType.Symbol:
+                info["symtable"] = column.symtable
+            payload_columns.append(info)
+        payload = {
+            "name": self._name,
+            "shard_size": shard_size // datetime.timedelta(milliseconds=1),
+            "columns": payload_columns,
+        }
+        # A conflicting table can have a different schema from the create request.
+        self._columns = None
+        with self._cluster._request("POST", "tables", json=payload) as response:
+            if response.status_code == 409:
+                raise AliasAlreadyExistsError(self._name)
+            if not response.is_success:
+                self._cluster._raise_http_error(response)
+            response.read()
+
+
+class _RestWriterData:
+    def __init__(self) -> None:
+        self.batches: List[Tuple[RestTable, NDArrayTime, List[MaskedArrayAny]]] = []
+
+    def append(
+        self, table: RestTable, index: NDArrayTime, columns: List[MaskedArrayAny]
+    ) -> None:
+        """Stage normalized arrays for REST submission."""
+        # Native WriterData also requires nanoseconds. Casting integers here
+        # would silently interpret inputs such as Unix seconds as nanoseconds.
+        index = np.asarray(index)
+        if index.dtype != np.dtype("datetime64[ns]"):
+            raise IncompatibleTypeError(
+                "The write index must have dtype datetime64[ns]"
+            )
+        self.batches.append((table, index, columns))
+
+
+class RestWriter:
+    def __init__(self, cluster: RestCluster) -> None:
+        self._cluster = cluster
+
+    def push(
+        self,
+        data: _RestWriterData,
+        *,
+        push_mode: WriterPushMode = WriterPushMode.Transactional,
+        deduplicate: Union[bool, List[str]] = False,
+        deduplication_mode: str = "drop",
+        write_through: bool = True,
+        retries: Union[int, RetryOptions] = 3,
+        **options: Any,
+    ) -> None:
+        """Submit rows by table with acknowledgement determined by the push mode.
+
+        Earlier requests may commit if a later one fails.
+        """
+        # Each table has its own Arrow schema and may need several requests.
+        #
+        # 1. Reject options that this transport cannot honor before uploading rows.
+        # 2. Derive the schema and deduplication keys from each destination table.
+        # 3. Send that table's batches in order. A lost response leaves the
+        #    write outcome uncertain, so the writer lets the error propagate.
+
+        # 1. Check transport options.
+        if push_mode not in _PUSH_MODES:
+            raise InvalidArgumentError(f"REST writes do not support {push_mode} push mode")
+        if write_through is not True or type(retries) is not int or retries != 3:
+            raise InvalidArgumentError(
+                "REST writes do not support write_through or retries tuning"
+            )
+        if options:
+            raise InvalidArgumentError(
+                "Unsupported REST write options: " + ", ".join(sorted(options))
+            )
+
+        # 2. Derive the destination schema and keys.
+        for table, index, columns in data.batches:
+            if not len(index):
+                continue
+            schema = pa.schema(
+                [("$table", pa.string()), ("$timestamp", pa.timestamp("ns"))]
+                + [(col.name, _ARROW_TYPES[col.type]) for col in table.list_columns()]
+            )
+            params = {"push-mode": _PUSH_MODES[push_mode]}
+            if deduplicate is not False:
+                # The server requires explicit names in an enabled mode.
+                # TODO: Request a full-row option and an unambiguous column list
+                # in the REST server so it can resolve these keys itself.
+                names = (
+                    schema.names[1:]
+                    if not deduplicate or deduplicate is True
+                    else deduplicate
+                )
+                # The server splits the URL-decoded value on commas. Escaping
+                # a comma on the wire would still give the server two names.
+                if any("," in name for name in names):
+                    raise InvalidArgumentError(
+                        "REST deduplication column names cannot contain commas"
+                    )
+                params["deduplication-columns"] = ",".join(names)
+                params["deduplication-mode"] = deduplication_mode
+            # 3. Send the batches in order.
+            for body in _row_bodies(table.get_name(), index, columns, schema):
+                with self._cluster._request(
+                    "POST",
+                    "rows",
+                    params=params,
+                    content=body,
+                    headers={"Content-Type": _ARROW_STREAM},
+                ) as response:
+                    if not response.is_success:
+                        self._cluster._raise_http_error(response)
+                    response.read()
+
+
+def _row_bodies(
+    name: str,
+    index: NDArrayTime,
+    columns: List[MaskedArrayAny],
+    schema: pa.Schema,
+) -> Iterator[bytes]:
+    """Yield IPC bodies in row order, raising if a single row exceeds the cap."""
+    # Recursive bisection keeps each half contiguous and visits the earlier
+    # half first. Every emitted body must pass its own complete IPC size check.
+    body = _serialize_rows(name, index, columns, schema)
+    if body is not None:
+        yield body
+        return
+    if len(index) == 1:
+        raise InvalidArgumentError("A single row exceeds the REST request body limit")
+
+    midpoint = len(index) // 2
+    for rows in (slice(0, midpoint), slice(midpoint, None)):
+        yield from _row_bodies(
+            name, index[rows], [column[rows] for column in columns], schema
+        )
+
+
+def _serialize_rows(
+    name: str,
+    index: NDArrayTime,
+    columns: List[MaskedArrayAny],
+    schema: pa.Schema,
+) -> Optional[bytes]:
+    """Encode a candidate IPC stream or report that it needs a smaller slice."""
+    # Measure size at increasing cost. Only the complete stream proves that
+    # the candidate fits in a request.
+    #
+    # 1. Reject candidates whose mandatory fields alone exceed the cap.
+    # 2. Encode typed arrays and check their record batch before allocating
+    #    the IPC output buffer.
+    # 3. Count all stream bytes before returning a request body.
+
+    # 1. Check the mandatory fields.
+    # The name bytes, UTF-8 offset and timestamp give a lower bound before
+    # Arrow allocates buffers. Data columns and IPC framing can raise the size.
+    if len(index) * (len(name.encode("utf-8")) + 4 + 8) > _MAX_ROWS_BODY_BYTES:
+        return None
+
+    # 2. Encode and measure the record batch.
+    try:
+        arrays = [
+            pa.array([name] * len(index), type=pa.string()),
+            pa.array(index, type=pa.timestamp("ns")),
+        ]
+        for field, column in zip(list(schema)[2:], columns):
+            values = column.data
+            if values.dtype.kind in ("S", "U"):
+                # Arrow's fixed-width NumPy conversion stops at the first NUL.
+                values = values.astype(object)
+            arrays.append(
+                pa.array(values, mask=np.ma.getmaskarray(column), type=field.type)
+            )
+    except pa.ArrowCapacityError:
+        # Arrow can exhaust the offset range before measuring the candidate.
+        # Bisection can bring each half back within that range.
+        return None
+
+    batch = pa.RecordBatch.from_arrays(arrays, schema=schema)
+    if pa.ipc.get_record_batch_size(batch) > _MAX_ROWS_BODY_BYTES:
+        return None
+
+    # 3. Check the complete stream.
+    with pa.BufferOutputStream() as output:
+        with pa.ipc.new_stream(output, schema) as stream:
+            stream.write_batch(batch)
+        body = output.getvalue()
+    # The batch size omits the stream schema and end marker.
+    return body.to_pybytes() if body.size <= _MAX_ROWS_BODY_BYTES else None
 
 
 _fixed_width_dtypes = {pa.int64(): np.dtype("int64"), pa.float64(): np.dtype("float64")}

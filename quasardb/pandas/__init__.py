@@ -36,8 +36,7 @@ from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional, Tuple, U
 
 import quasardb
 import quasardb.numpy as qdbnp
-import quasardb.table_cache as table_cache
-from quasardb.quasardb import Cluster, Table, Writer
+from quasardb.quasardb import Cluster, Table
 from quasardb.typing import ClusterConnection, DType, MaskedArrayAny, Range, RangeSet
 
 logger = logging.getLogger("quasardb.pandas")
@@ -469,10 +468,10 @@ def _extract_columns(
 
 def write_dataframes(
     dfs: Union[
-        Dict[TableLike, pd.DataFrame],
-        List[tuple[TableLike, pd.DataFrame]],
+        Dict[qdbnp._WriteTableLike, pd.DataFrame],
+        List[Tuple[qdbnp._WriteTableLike, pd.DataFrame]],
     ],
-    cluster: quasardb.Cluster,
+    cluster: ClusterConnection,
     *,
     create: bool = False,
     shard_size: Optional[timedelta] = None,
@@ -488,11 +487,11 @@ def write_dataframes(
     deduplicate: Union[bool, str, List[str]] = False,
     deduplication_mode: str = "drop",
     infer_types: bool = True,
-    writer: Optional[Writer] = None,
+    writer: Optional[qdbnp._WriteWriter] = None,
     write_through: bool = True,
     retries: Union[int, quasardb.RetryOptions] = 3,
     **kwargs: Any,
-) -> List[Table]:
+) -> List[qdbnp._WriteTable]:
     """
     Store dataframes into a table. Any additional parameters not documented here
     are passed to numpy.write_arrays(). Please consult the pydoc of that function
@@ -515,28 +514,29 @@ def write_dataframes(
       The shard size of the timeseries you wish to create when `create` is True.
     """
 
-    # If dfs is a dict, we convert it to a list of tuples.
+    # Prepare each frame against the destination schema and let NumPy submit it.
+    #
+    # 1. Resolve table handles once so the adapters can share the schema.
+    # 2. Create any requested tables, then prepare ordered columns and timestamps
+    #    against the schema that actually exists.
+    # 3. Pass the prepared frames to NumPy for transport-specific submission.
+
     if isinstance(dfs, dict):
         dfs = list(dfs.items())
 
     if shard_size is not None and create == False:
         raise ValueError("Invalid argument: shard size provided while create is False")
 
-    # If the tables are provided as strings, we look them up.
-    dfs_ = []
-    for table, df in dfs:
-        if isinstance(table, str):
-            table = table_cache.lookup(table, cluster)
-
-        dfs_.append((table, df))
+    # 1. Resolve table handles.
+    dfs_ = [(qdbnp._resolve_write_table(table, cluster), df) for table, df in dfs]
 
     data_by_table = []
 
+    # 2. Prepare columns against the destination schema.
     for table, df in dfs_:
         logger.debug("quasardb.pandas.write_dataframe, create = %s", create)
         assert isinstance(df, pd.DataFrame)
 
-        # Create table if requested
         if create:
             _create_table_from_df(df, table, shard_size)
 
@@ -548,18 +548,17 @@ def write_dataframes(
             )
             df = df.sort_index().reindex()
 
-        # We pass everything else to our qdbnp.write_arrays function, as generally speaking
-        # it is (much) more sensible to deal with numpy arrays than Pandas dataframes:
-        # pandas has the bad habit of wanting to cast data to different types if your data
-        # is sparse, most notably forcing sparse integer arrays to floating points.
+        # Extract against the destination types because pandas may represent a
+        # sparse integer column as floats.
 
         data = _extract_columns(df, cinfos)
         data["$timestamp"] = ma.masked_array(
             df.index.to_numpy(copy=False, dtype="datetime64[ns]")
-        )  # We cast to masked_array to enforce typing compliance
+        )
 
         data_by_table.append((table, data))
 
+    # 3. Submit the prepared frames.
     kwargs["deprecation_stacklevel"] = kwargs.get("deprecation_stacklevel", 1) + 1
     return qdbnp.write_arrays(
         data_by_table,
@@ -584,8 +583,8 @@ def write_dataframes(
 
 def write_dataframe(
     df: pd.DataFrame,
-    cluster: quasardb.Cluster,
-    table: TableLike,
+    cluster: ClusterConnection,
+    table: qdbnp._WriteTableLike,
     *,
     create: bool = False,
     shard_size: Optional[timedelta] = None,
@@ -601,11 +600,11 @@ def write_dataframe(
     deduplicate: Union[bool, str, List[str]] = False,
     deduplication_mode: str = "drop",
     infer_types: bool = True,
-    writer: Optional[Writer] = None,
+    writer: Optional[qdbnp._WriteWriter] = None,
     write_through: bool = True,
     retries: Union[int, quasardb.RetryOptions] = 3,
     **kwargs: Any,
-) -> List[Table]:
+) -> List[qdbnp._WriteTable]:
     """
     Store a single dataframe into a table. Takes the same arguments as `write_dataframes`, except only
     a single df/table combination.
@@ -634,8 +633,8 @@ def write_dataframe(
 
 def write_pinned_dataframe(
     df: pd.DataFrame,
-    cluster: quasardb.Cluster,
-    table: TableLike,
+    cluster: ClusterConnection,
+    table: qdbnp._WriteTableLike,
     *,
     create: bool = False,
     shard_size: Optional[timedelta] = None,
@@ -651,11 +650,11 @@ def write_pinned_dataframe(
     deduplicate: Union[bool, str, List[str]] = False,
     deduplication_mode: str = "drop",
     infer_types: bool = True,
-    writer: Optional[Writer] = None,
+    writer: Optional[qdbnp._WriteWriter] = None,
     write_through: bool = True,
     retries: Union[int, quasardb.RetryOptions] = 3,
     **kwargs: Any,
-) -> List[Table]:
+) -> List[qdbnp._WriteTable]:
     """
     Legacy wrapper around write_dataframe()
     """
@@ -687,8 +686,8 @@ def write_pinned_dataframe(
 
 
 def _create_table_from_df(
-    df: pd.DataFrame, table: Table, shard_size: Optional[timedelta] = None
-) -> Table:
+    df: pd.DataFrame, table: qdbnp._WriteTable, shard_size: Optional[timedelta] = None
+) -> qdbnp._WriteTable:
     cols = list()
 
     dtypes = _get_inferred_dtypes(df)
