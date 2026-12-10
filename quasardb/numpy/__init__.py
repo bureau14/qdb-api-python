@@ -33,6 +33,7 @@ import time
 import warnings
 from typing import (
     Any,
+    AsyncGenerator,
     Dict,
     Iterable,
     Iterator,
@@ -1237,6 +1238,33 @@ def _concat_query_batches(
     return idx, [_concat_masked(list(cols)) for cols in zip(*ls)]
 
 
+async def stream_query_async(
+    cluster: quasardb.RestCluster,
+    query: str,
+    *,
+    index: Optional[Union[str, int]] = None,
+    dict: bool = False,
+    batch_size: Optional[int] = 2**16,
+) -> AsyncGenerator[
+    Tuple[NDArrayAny, Union[Dict[str, MaskedArrayAny], List[MaskedArrayAny]]], None
+]:
+    """Yield (index, columns) batches using the same index semantics as stream_query().
+
+    Use async for to iterate. After an early break, await the generator's
+    aclose() method to release the REST response immediately.
+    """
+    offset = 0
+    async with cluster.stream_query_async(
+        query, batch_size=2**16 if batch_size is None else batch_size
+    ) as stream:
+        async for batch in stream:
+            rows, columns = _xform_query_results(
+                list(batch.items()), index, dict, offset=offset
+            )
+            offset += rows.size
+            yield rows, columns
+
+
 async def query_async(
     cluster: quasardb.RestCluster,
     query: str,
@@ -1275,19 +1303,8 @@ async def query_async(
       Defaults to False.
 
     """
-    # Carry the row count across batches so the synthetic index never restarts.
-    offset = 0
-    batches = []
-    async with cluster.stream_query_async(query, batch_size=2**16) as stream:
-        async for batch in stream:
-            # _xform_query_results removes the index from this list. Repeated
-            # names keep the first position and the last column's values.
-            row_index, columns = _xform_query_results(
-                list(batch.items()), index, dict, offset=offset
-            )
-            batches.append((row_index, columns))
-            offset += row_index.size
-    return _concat_query_batches(batches, dict)
+    stream = stream_query_async(cluster, query, index=index, dict=dict)
+    return _concat_query_batches([batch async for batch in stream], dict)
 
 
 def query(
