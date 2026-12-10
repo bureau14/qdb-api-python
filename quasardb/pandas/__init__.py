@@ -29,7 +29,6 @@
 from __future__ import annotations
 
 import itertools
-import asyncio
 import logging
 import warnings
 from datetime import timedelta
@@ -120,9 +119,7 @@ async def query_async(
     """
     rows, columns = await qdbnp.query_async(cluster, query, index=index, dict=True)
     name = "$index" if index is None else index
-    return await asyncio.to_thread(
-        pd.DataFrame, columns, index=pd.Index(rows, name=name)
-    )
+    return pd.DataFrame(columns, index=pd.Index(rows, name=name))
 
 
 def query(

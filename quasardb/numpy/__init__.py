@@ -28,7 +28,6 @@
 #
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
 import warnings
@@ -1288,8 +1287,7 @@ async def query_async(
             )
             batches.append((row_index, columns))
             offset += row_index.size
-    # Keep the event loop available while NumPy copies the result.
-    return await asyncio.to_thread(_concat_query_batches, batches, dict)
+    return _concat_query_batches(batches, dict)
 
 
 def query(

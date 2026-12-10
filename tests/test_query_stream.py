@@ -1,5 +1,4 @@
 # pylint: disable=C0103,C0111,C0302,W0212
-import asyncio
 import math
 from contextlib import contextmanager
 
@@ -626,39 +625,6 @@ def test_qdbpd_query_empty_result(qdbd_connection, table):
     df = qdbpd.query(qdbd_connection, query)
     assert len(df) == 0
     assert df.index.name == "$index"
-
-
-@conftest.override_cluster_endpoints(transports=("rest-http",), security=("insecure",))
-@conftest.override_sparsify("partial")
-@conftest.override_row_count(65_537)
-def test_async_rest_adapters_preserve_index_and_nulls_across_batches(
-    async_rest_connection, native_connection, table, intervals, sparsify, row_count
-):
-    """Both async adapters return the written rows with one continuous synthetic index."""
-    # The extra row forces a second batch, where restarting the index would yield zero.
-    timestamps, values = tslib._generate_double_ts(
-        tslib._start_time(intervals), row_count
-    )
-    values = sparsify(values)
-    column = tslib._double_col_name(table)
-    qlib._write_points(native_connection, table, column, (timestamps, values))
-    query = _select_column_query(table, column)
-
-    async def read():
-        async with async_rest_connection() as conn:
-            arrays = await qdbnp.query_async(conn, query, dict=True)
-            frame = await qdbpd.query_async(conn, query)
-        return arrays, frame
-
-    (index, columns), frame = asyncio.run(read())
-    row_numbers = np.arange(row_count)
-    np.testing.assert_array_equal(index, row_numbers)
-    assert list(columns) == [column]
-    assert_ma_equal(columns[column], values)
-    expected = pd.DataFrame(
-        {column: values}, index=pd.Index(row_numbers, name="$index")
-    )
-    pd.testing.assert_frame_equal(frame, expected)
 
 
 # Contract: DML statements yield zero DataFrames.

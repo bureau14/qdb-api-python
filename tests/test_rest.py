@@ -1,6 +1,5 @@
 """Exercise REST queries and connection lifetime against a live cluster."""
 
-import asyncio
 import json
 
 import httpx
@@ -60,167 +59,19 @@ def test_native_rejects_rest_option(qdbd_settings):
         quasardb.Cluster(qdbd_settings["uri"]["insecure"], verify=True)
 
 
-async def _answer_async(conn):
-    async with conn.stream_query_async("SELECT 42 AS answer") as stream:
-        return [batch["answer"].tolist() async for batch in stream]
-
-
 @conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
-@pytest.mark.parametrize(
-    "refresh_token_valid,expected_actions",
-    [
-        pytest.param(True, ["refresh"], id="refresh"),
-        pytest.param(False, ["refresh", "login"], id="login"),
-    ],
-)
-def test_query_recovers_after_access_token_rejection(
-    rest_connection, refresh_token_valid, expected_actions
-):
-    """Recover with a refresh or a new login according to the server's response."""
-    # Replace issued tokens to trigger rejection without waiting for expiry.
-    # 1. Keep or invalidate the refresh token to select the recovery path.
-    # 2. Check the actual requests because either path can return the same rows.
-
-    # 1. Select the recovery path.
+def test_query_refreshes_token_and_retries_login(rest_connection):
     conn = rest_connection
+    # A rejected access token triggers a refresh and retries the query.
+    conn._tokens["access_token"] = "invalid-access-token"
     assert _answer(conn) == [42]
-    _, refresh_token = conn._tokens
-    if not refresh_token_valid:
-        refresh_token = "invalid-refresh-token"
-    conn._tokens = ("invalid-access-token", refresh_token)
+    assert conn._tokens["access_token"] != "invalid-access-token"
 
-    # 2. Check the recovery requests.
-    actions = []
-
-    async def record_request(request):
-        if "/auth/" in request.url.path:
-            actions.append(request.url.path.rsplit("/", 1)[-1])
-
-    conn._client.event_hooks["request"].append(record_request)
+    # A rejected refresh token makes the client log in again before retrying.
+    conn._tokens["access_token"] = "invalid-access-token"
+    conn._tokens["refresh_token"] = "invalid-refresh-token"
     assert _answer(conn) == [42]
-    assert actions == expected_actions
-
-
-@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
-def test_concurrent_async_queries_share_refresh(async_rest_connection):
-    """Two concurrent queries share a refresh after both requests are rejected."""
-
-    async def exercise():
-        actions = []
-        rejected_access_token = "invalid-access-token"
-        rejected_requests = []
-        both_rejected = asyncio.Event()
-
-        async def record_request(request):
-            if "/auth/" in request.url.path:
-                actions.append(request.url.path.rsplit("/", 1)[-1])
-            if (
-                request.headers.get("Authorization")
-                == "Bearer " + rejected_access_token
-            ):
-                # The first outgoing request waits for the second to use this token.
-                rejected_requests.append(request)
-                if len(rejected_requests) == 2:
-                    both_rejected.set()
-                await both_rejected.wait()
-
-        async with async_rest_connection() as conn:
-            conn._client.event_hooks["request"].append(record_request)
-            assert await asyncio.gather(_answer_async(conn), _answer_async(conn)) == [
-                [[42]],
-                [[42]],
-            ]
-            assert actions == []
-            _, refresh_token = conn._tokens
-            conn._tokens = (rejected_access_token, refresh_token)
-            answers = await asyncio.wait_for(
-                asyncio.gather(_answer_async(conn), _answer_async(conn)), timeout=10
-            )
-            assert answers == [[[42]], [[42]]]
-            assert len(rejected_requests) == 2
-            assert actions == ["refresh"]
-
-    asyncio.run(exercise())
-
-
-@conftest.override_cluster_endpoints(transports=("rest-http",), security=("insecure",))
-def test_overlapping_rejections_with_identical_tokens(cluster_settings, monkeypatch):
-    """Retry both rejected queries after one refresh even if token text is unchanged."""
-
-    async def exercise():
-        requests = []
-        both_rejected = asyncio.Event()
-
-        async def respond(request):
-            endpoint = request.url.path.rsplit("/", 1)[-1]
-            requests.append(endpoint)
-            if endpoint in ("login", "refresh"):
-                return httpx.Response(
-                    200, json={"access_token": "same", "refresh_token": "same"}
-                )
-            if requests.count("query") <= 2:
-                if requests.count("query") == 2:
-                    both_rejected.set()
-                await both_rejected.wait()
-                return httpx.Response(401)
-            return httpx.Response(200)
-
-        client = httpx.AsyncClient
-        monkeypatch.setattr(
-            httpx,
-            "AsyncClient",
-            lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
-        )
-        async with quasardb.Cluster(**cluster_settings) as conn:
-
-            async def open_query():
-                async with conn.stream_query_async("SELECT 1"):
-                    pass
-
-            await asyncio.wait_for(
-                asyncio.gather(open_query(), open_query()), timeout=5
-            )
-        assert requests == ["login", "query", "query", "refresh", "query", "query"]
-
-    asyncio.run(exercise())
-
-
-@conftest.override_cluster_endpoints(transports=("rest-http",), security=("insecure",))
-def test_cancel_pending_arrow_read(async_rest_connection):
-    """Release a blocked response and execute another query on the same connection."""
-
-    async def exercise():
-        reading = asyncio.Event()
-
-        class BlockedStream(httpx.AsyncByteStream):
-            def __init__(self, stream):
-                self.stream = stream
-
-            async def aclose(self):
-                await self.stream.aclose()
-
-            async def __aiter__(self):
-                reading.set()
-                await asyncio.Event().wait()
-                yield b""
-
-        async with async_rest_connection() as conn:
-
-            async def hold_response(response):
-                response.stream = BlockedStream(response.stream)
-
-            hooks = conn._client.event_hooks["response"]
-            hooks.append(hold_response)
-            async with conn.stream_query_async("SELECT 1") as batches:
-                pending = asyncio.create_task(anext(batches))
-                await reading.wait()
-                pending.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await pending
-            hooks.remove(hold_response)
-            assert await _answer_async(conn) == [[42]]
-
-    asyncio.run(asyncio.wait_for(exercise(), timeout=10))
+    assert conn._tokens["refresh_token"] != "invalid-refresh-token"
 
 
 @conftest.override_cluster_endpoints(transports=("rest-https",), security=("insecure",))

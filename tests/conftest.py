@@ -10,7 +10,6 @@ import numpy.ma as ma
 import pandas as pd
 import datetime
 import pprint
-from contextlib import asynccontextmanager
 from functools import partial
 
 import quasardb
@@ -1095,15 +1094,3 @@ def mock_failure_options(mock_failure_count):
 def rest_connection(cluster_settings):
     with quasardb.Cluster(**cluster_settings) as conn:
         yield conn
-
-
-@pytest.fixture
-def async_rest_connection(cluster_settings):
-    """Open and close the connection on the event loop driven by the test."""
-
-    @asynccontextmanager
-    async def connect():
-        async with quasardb.Cluster(**cluster_settings) as conn:
-            yield conn
-
-    return connect
