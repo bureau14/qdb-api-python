@@ -28,6 +28,7 @@
 #
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import warnings
@@ -1235,6 +1236,60 @@ def _concat_query_batches(
 
     ls = [cast(List[MaskedArrayAny], x[1]) for x in xs]
     return idx, [_concat_masked(list(cols)) for cols in zip(*ls)]
+
+
+async def query_async(
+    cluster: quasardb.RestCluster,
+    query: str,
+    index: Optional[Union[str, int]] = None,
+    dict: bool = False,
+) -> Tuple[NDArrayAny, Union[Dict[str, MaskedArrayAny], List[MaskedArrayAny]]]:
+    """
+    Execute a query asynchronously and return the results as numpy arrays. The shape of the return value
+    is always:
+
+      tuple[index, dict | list[np.array]]
+
+
+    If `dict` is True, constructs a dict[str, np.array] where the key is the column name.
+    Otherwise, it returns a list of all the individual data arrays.
+
+    Results with duplicate column names collapse to the last occurrence.
+
+    Requires Python 3.11 or newer.
+
+    Parameters:
+    -----------
+
+    cluster : quasardb.RestCluster
+      Active connection to the QuasarDB cluster
+
+    query : str
+      The query to execute.
+
+    index : optional[str | int]
+      If provided, resolves column and uses that as the index. If string (e.g. `$timestamp`), uses
+      that column as the index. If int (e.g. `1`), looks up the column based on that offset.
+
+    dict : bool
+      If true, returns data arrays as a dict, otherwise a list of np.arrays.
+      Defaults to False.
+
+    """
+    # Carry the row count across batches so the synthetic index never restarts.
+    offset = 0
+    batches = []
+    async with cluster.stream_query_async(query, batch_size=2**16) as stream:
+        async for batch in stream:
+            # _xform_query_results removes the index from this list. Repeated
+            # names keep the first position and the last column's values.
+            row_index, columns = _xform_query_results(
+                list(batch.items()), index, dict, offset=offset
+            )
+            batches.append((row_index, columns))
+            offset += row_index.size
+    # Keep the event loop available while NumPy copies the result.
+    return await asyncio.to_thread(_concat_query_batches, batches, dict)
 
 
 def query(

@@ -3,12 +3,14 @@ import os
 import json
 import random
 import string
+import sys
 import pytest
 import numpy as np
 import numpy.ma as ma
 import pandas as pd
 import datetime
 import pprint
+from contextlib import asynccontextmanager
 from functools import partial
 
 import quasardb
@@ -53,11 +55,19 @@ def override_cluster_endpoints(
 ):
     """Run an opted-in test on the selected transports and backends."""
     endpoints = [
-        (transport, backend) for transport in transports for backend in security
+        pytest.param(
+            (transport, backend),
+            id="-".join((transport, backend)),
+            # REST needs asyncio.Runner. Native endpoints also run on older Python.
+            marks=pytest.mark.skipif(
+                transport != "native" and sys.version_info < (3, 11),
+                reason="REST connections require Python 3.11",
+            ),
+        )
+        for transport in transports
+        for backend in security
     ]
-    return pytest.mark.parametrize(
-        "endpoint", endpoints, ids=["-".join(pair) for pair in endpoints], indirect=True
-    )
+    return pytest.mark.parametrize("endpoint", endpoints, indirect=True)
 
 
 @pytest.fixture(scope="module")
@@ -1085,3 +1095,15 @@ def mock_failure_options(mock_failure_count):
 def rest_connection(cluster_settings):
     with quasardb.Cluster(**cluster_settings) as conn:
         yield conn
+
+
+@pytest.fixture
+def async_rest_connection(cluster_settings):
+    """Open and close the connection on the event loop driven by the test."""
+
+    @asynccontextmanager
+    async def connect():
+        async with quasardb.Cluster(**cluster_settings) as conn:
+            yield conn
+
+    return connect

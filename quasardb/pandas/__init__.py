@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import itertools
+import asyncio
 import logging
 import warnings
 from datetime import timedelta
@@ -89,6 +90,39 @@ _dtype_map: Dict[Any, quasardb.ColumnType] = {
 
 # Type hint for TableLike parameter
 TableLike = Union[str, Table]
+
+
+async def query_async(
+    cluster: quasardb.RestCluster,
+    query: str,
+    index: Optional[Union[str, int]] = None,
+) -> pd.DataFrame:
+    """
+    Execute *query* asynchronously and return the result as a pandas DataFrame.
+
+    Concatenates the async query batches. If the query yields no batches,
+    returns an empty DataFrame with a named datetime index. Prefer
+    `RestCluster.stream_query_async()` when the result may not fit into memory.
+
+    Requires Python 3.11 or newer.
+
+    Parameters
+    ----------
+    cluster : quasardb.RestCluster
+        Active connection to the QuasarDB cluster.
+
+    query : str
+        The query to execute.
+
+    index : str | int | None, default None
+        Column to use as index.  When None a synthetic index is created and
+        named "$index".
+    """
+    rows, columns = await qdbnp.query_async(cluster, query, index=index, dict=True)
+    name = "$index" if index is None else index
+    return await asyncio.to_thread(
+        pd.DataFrame, columns, index=pd.Index(rows, name=name)
+    )
 
 
 def query(
