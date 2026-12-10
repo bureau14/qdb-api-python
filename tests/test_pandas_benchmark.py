@@ -1,7 +1,9 @@
 # pylint: disable=C0103,C0111,C0302,W0212
 import pytest
 import numpy as np
+import conftest
 import test_pandas as pandaslib
+import quasardb
 import quasardb.pandas as qdbpd
 import utils
 
@@ -65,7 +67,9 @@ def test_benchmark_dataframe_write(qdbd_connection, table, benchmark):
 
 
 @pytest.mark.skip(reason="Skip unless you're benching the pinned writer")
-@pytest.mark.parametrize("query_handler", ["dict", "numpy"])
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 @pytest.mark.parametrize(
     "row_count",
     [
@@ -80,24 +84,19 @@ def test_benchmark_dataframe_write(qdbd_connection, table, benchmark):
     "column_name", ["the_double", "the_int64", "the_blob", "the_string", "the_ts"]
 )
 def test_benchmark_dataframe_query(
-    query_handler, row_count, column_name, qdbd_connection, table, benchmark
+    row_count, column_name, qdbd_connection, native_connection, table, benchmark
 ):
-    qdbd_connection.options().set_client_max_in_buf_size(4 * 1024 * 1024 * 1024)
-
     # Ensures that we can do a full-circle write and read of a dataframe
     df = pandaslib.gen_df(np.datetime64("2017-01-01"), row_count, unit="s")
-    qdbpd.write_pinned_dataframe(
-        df,
-        qdbd_connection,
+    qdbpd.write_dataframe(
+        df[[column_name]],
+        native_connection,
         table,
         push_mode=quasardb.WriterPushMode.Fast,
-        infer_types=False,
     )
 
     q = 'SELECT "{}" FROM "{}"'.format(column_name, table.get_name())
 
-    numpy = False
-    if query_handler == "numpy":
-        numpy = True
-
-    benchmark(qdbpd.query, qdbd_connection, q, numpy=numpy)
+    result = benchmark(qdbpd.query, qdbd_connection, q)
+    assert len(result) == row_count
+    assert list(result.columns) == [column_name]
