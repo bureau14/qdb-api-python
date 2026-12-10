@@ -1,5 +1,6 @@
 """Exercise the REST connection lifecycle, queries, and Arrow writes."""
 
+import asyncio
 import json
 
 import httpx
@@ -198,7 +199,7 @@ def test_rest_sentinels_are_values(rest_connection, query, kind):
 
 @pytest.fixture
 def rest_client(monkeypatch):
-    client = httpx.Client
+    client = httpx.AsyncClient
 
     def connect(handler):
         def route(request):
@@ -211,7 +212,7 @@ def rest_client(monkeypatch):
 
         monkeypatch.setattr(
             rest.httpx,
-            "Client",
+            "AsyncClient",
             lambda **kwargs: client(transport=httpx.MockTransport(route), **kwargs),
         )
         return quasardb.Cluster("http://mock")
@@ -363,8 +364,11 @@ def test_rest_write_splits_ipc_in_order(rest_client, monkeypatch, fail_second):
     # An interrupted second response must stop the write without replay.
     requests = []
 
-    class InterruptedResponse(httpx.SyncByteStream):
-        def __iter__(self):
+    class InterruptedResponse(httpx.AsyncByteStream):
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
             raise httpx.ReadTimeout("response interrupted")
 
     def respond(request):
@@ -477,6 +481,36 @@ def test_native_deduplication_accepts_comma_in_column_name(
     stored_index, stored_columns = qdbnp.read_arrays(native_connection, [table])
     np.testing.assert_array_equal(stored_index, index)
     assert stored_columns[column].tolist() == [42]
+
+
+@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
+def test_rest_table_and_writer_async(cluster_settings, native_connection, table_name):
+    index = np.array(["2026-01-01"], dtype="datetime64[ns]")
+
+    async def write_and_query():
+        # Create, inspect, write, and query on the same connection and event loop.
+        async with quasardb.Cluster(**cluster_settings) as conn:
+            table = conn.table(table_name)
+            columns = [quasardb.ColumnInfo(quasardb.ColumnType.Int64, "count")]
+            await table.create_async(columns)
+            with pytest.raises(quasardb.AliasAlreadyExistsError):
+                await table.create_async(columns)
+            assert [column.name for column in await table.list_columns_async()] == [
+                "count"
+            ]
+            data = rest._RestWriterData()
+            data.append(table, index, [np.ma.array([42], dtype=np.int64)])
+            await conn.writer().push_async(data)
+            _, result = await qdbnp.query_async(
+                conn, f'SELECT "count" FROM "{table_name}"', dict=True
+            )
+            return result["count"].tolist()
+
+    assert asyncio.run(write_and_query()) == [42]
+    native_table = native_connection.table(table_name)
+    stored_index, stored_columns = qdbnp.read_arrays(native_connection, [native_table])
+    np.testing.assert_array_equal(stored_index, index)
+    assert stored_columns["count"].tolist() == [42]
 
 
 def test_rest_deduplication_rejects_comma_in_column_name(rest_client):

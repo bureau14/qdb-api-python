@@ -181,7 +181,7 @@ def _rest_base_url(uri: str, enable_encryption: bool) -> str:
 class RestCluster:
     """Connection to the QuasarDB cluster through REST API
 
-    Entering the connection context or opening the first query authenticates the client.
+    Entering the connection context or making the first request authenticates the client.
     Use an instance in one mode for its lifetime. Synchronous calls must use one
     thread outside a running event loop. Asynchronous calls may run concurrently
     on one event loop. Consume each stream inside its query context and close
@@ -301,36 +301,32 @@ class RestCluster:
         self._tokens = {"access_token": access, "refresh_token": renewal}
 
     @asynccontextmanager
-    async def _post_query(
-        self, query: str, batch_size: int
+    async def _request(
+        self, method: str, path: str, **kwargs: Any
     ) -> AsyncIterator[httpx.Response]:
-        """Close the first unauthorized response before refreshing and retrying once."""
+        """Send an authenticated request and replay once after token rejection."""
+        # Queries and writes share the same token pair. Only a response that
+        # rejects the token is safe to replay.
+        #
+        # 1. Authenticate and send with the current token pair.
+        # 2. Refresh after closing a rejected response. Concurrent requests
+        #    that used the same pair can share the refresh.
+
+        # 1. Send with the current token pair.
         await self._ensure_authenticated()
-        body = query.encode("utf-8")
+        headers = dict(kwargs.pop("headers", {}))
         for attempt in range(2):
             tokens = self._tokens
-            headers = {
-                "Content-Type": "text/plain",
-                "Accept": "application/vnd.apache.arrow.stream",
-                "Authorization": "Bearer " + tokens["access_token"],
-            }
+            headers["Authorization"] = "Bearer " + tokens["access_token"]
             async with self._client.stream(
-                "POST",
-                "query",
-                params={"batch_size": batch_size},
-                content=body,
-                headers=headers,
+                method, path, headers=headers, **kwargs
             ) as response:
-                if response.status_code == 200:
+                if response.status_code != 401 or attempt:
                     yield response
                     return
-                if response.status_code != 401 or attempt:
-                    await self._raise_http_error(response, query=True)
-            # An interrupted query may already have taken effect. Only a 401 is replayed.
+            # 2. Refresh after closing the rejected response.
             async with self._auth_lock:
-                # Refresh only if this request used the current token pair. Another
-                # request may already have refreshed it. Each refresh installs a new
-                # dictionary even when the server returns identical token strings.
+                # Each refresh installs a new pair even if the token text matches.
                 if self._tokens is tokens:
                     await self._authenticate(refresh=True)
 
@@ -436,7 +432,15 @@ class RestCluster:
             raise TypeError("batch_size must be an integer")
         if batch_size <= 0:
             raise InvalidArgumentError("REST batch_size must be positive")
-        async with self._post_query(query, batch_size) as response:
+        async with self._request(
+            "POST",
+            "query",
+            params={"batch_size": batch_size},
+            content=query.encode("utf-8"),
+            headers={"Content-Type": "text/plain", "Accept": _ARROW_STREAM},
+        ) as response:
+            if response.status_code != 200:
+                await self._raise_http_error(response, query=True)
             async with contextlib.aclosing(_stream_batches(response)) as batches:
                 yield batches
 
@@ -506,32 +510,47 @@ class RestTable:
         self._cluster = cluster
         self._name = name
         self._columns: Optional[List[ColumnInfo]] = None
+        # A concurrent lookup must finish before creation invalidates the schema.
+        self._schema_lock = asyncio.Lock()
 
     def get_name(self) -> str:
         return self._name
 
     def list_columns(self) -> List[ColumnInfo]:
         """Return the data columns in the order used for positional writes."""
-        if self._columns is None:
-            path = "tables/" + quote(self._name, safe="")
-            with self._cluster._request("GET", path) as response:
-                if response.status_code == 404:
-                    raise AliasNotFoundError(self._name)
-                if not response.is_success:
-                    self._cluster._raise_http_error(response)
-                columns = response.read()
-            # The REST schema includes the implicit index. Native list_columns
-            # exposes only data columns, in their positional write order.
-            self._columns = [
-                ColumnInfo(
-                    _COLUMN_TYPES[col["type"]], col["name"], col.get("symtable", "")
-                )
-                for col in json.loads(columns)["columns"]
-                if col["name"] != "$timestamp"
-            ]
-        return self._columns.copy()
+        return self._cluster._run(self.list_columns_async())
+
+    async def list_columns_async(self) -> List[ColumnInfo]:
+        """Return the data columns in the order used for positional writes."""
+        async with self._schema_lock:
+            if self._columns is None:
+                path = "tables/" + quote(self._name, safe="")
+                async with self._cluster._request("GET", path) as response:
+                    if response.status_code == 404:
+                        raise AliasNotFoundError(self._name)
+                    if not response.is_success:
+                        await self._cluster._raise_http_error(response)
+                    columns = await response.aread()
+                # The REST schema includes the implicit index. Native list_columns
+                # exposes only data columns, in their positional write order.
+                self._columns = [
+                    ColumnInfo(
+                        _COLUMN_TYPES[col["type"]], col["name"], col.get("symtable", "")
+                    )
+                    for col in json.loads(columns)["columns"]
+                    if col["name"] != "$timestamp"
+                ]
+            return self._columns.copy()
 
     def create(
+        self,
+        columns: Sequence[ColumnInfo],
+        shard_size: datetime.timedelta = datetime.timedelta(days=1),
+    ) -> None:
+        """Create the table, raising AliasAlreadyExistsError on a conflict."""
+        self._cluster._run(self.create_async(columns, shard_size))
+
+    async def create_async(
         self,
         columns: Sequence[ColumnInfo],
         shard_size: datetime.timedelta = datetime.timedelta(days=1),
@@ -548,14 +567,17 @@ class RestTable:
             "shard_size": shard_size // datetime.timedelta(milliseconds=1),
             "columns": payload_columns,
         }
-        # A conflicting table can have a different schema from the create request.
-        self._columns = None
-        with self._cluster._request("POST", "tables", json=payload) as response:
-            if response.status_code == 409:
-                raise AliasAlreadyExistsError(self._name)
-            if not response.is_success:
-                self._cluster._raise_http_error(response)
-            response.read()
+        async with self._schema_lock:
+            # A conflicting table can have a different schema from the create request.
+            self._columns = None
+            async with self._cluster._request(
+                "POST", "tables", json=payload
+            ) as response:
+                if response.status_code == 409:
+                    raise AliasAlreadyExistsError(self._name)
+                if not response.is_success:
+                    await self._cluster._raise_http_error(response)
+                await response.aread()
 
 
 class _RestWriterData:
@@ -580,7 +602,53 @@ class RestWriter:
     def __init__(self, cluster: RestCluster) -> None:
         self._cluster = cluster
 
+    @staticmethod
+    def _validate_push_options(
+        push_mode: WriterPushMode,
+        write_through: bool,
+        retries: Union[int, RetryOptions],
+        options: Dict[str, Any],
+    ) -> None:
+        if push_mode not in _PUSH_MODES:
+            raise InvalidArgumentError(
+                f"REST writes do not support {push_mode} push mode"
+            )
+        if write_through is not True:
+            raise InvalidArgumentError(
+                "REST writes do not support write_through tuning"
+            )
+        if type(retries) is not int or retries != 3:
+            raise InvalidArgumentError("REST writes do not support retries tuning")
+        if options:
+            raise InvalidArgumentError(
+                "Unsupported REST write options: " + ", ".join(options)
+            )
+
     def push(
+        self,
+        data: _RestWriterData,
+        *,
+        push_mode: WriterPushMode = WriterPushMode.Transactional,
+        deduplicate: Union[bool, List[str]] = False,
+        deduplication_mode: str = "drop",
+        write_through: bool = True,
+        retries: Union[int, RetryOptions] = 3,
+        **options: Any,
+    ) -> None:
+        """Submit rows by table. Earlier requests may commit if a later one fails."""
+        self._cluster._run(
+            self.push_async(
+                data,
+                push_mode=push_mode,
+                deduplicate=deduplicate,
+                deduplication_mode=deduplication_mode,
+                write_through=write_through,
+                retries=retries,
+                **options,
+            )
+        )
+
+    async def push_async(
         self,
         data: _RestWriterData,
         *,
@@ -603,24 +671,16 @@ class RestWriter:
         #    write outcome uncertain, so the writer lets the error propagate.
 
         # 1. Check transport options.
-        if push_mode not in _PUSH_MODES:
-            raise InvalidArgumentError(f"REST writes do not support {push_mode} push mode")
-        if write_through is not True or type(retries) is not int or retries != 3:
-            raise InvalidArgumentError(
-                "REST writes do not support write_through or retries tuning"
-            )
-        if options:
-            raise InvalidArgumentError(
-                "Unsupported REST write options: " + ", ".join(sorted(options))
-            )
+        self._validate_push_options(push_mode, write_through, retries, options)
 
         # 2. Derive the destination schema and keys.
         for table, index, columns in data.batches:
             if not len(index):
                 continue
+            destination_columns = await table.list_columns_async()
             schema = pa.schema(
                 [("$table", pa.string()), ("$timestamp", pa.timestamp("ns"))]
-                + [(col.name, _ARROW_TYPES[col.type]) for col in table.list_columns()]
+                + [(col.name, _ARROW_TYPES[col.type]) for col in destination_columns]
             )
             params = {"push-mode": _PUSH_MODES[push_mode]}
             if deduplicate is not False:
@@ -642,7 +702,7 @@ class RestWriter:
                 params["deduplication-mode"] = deduplication_mode
             # 3. Send the batches in order.
             for body in _row_bodies(table.get_name(), index, columns, schema):
-                with self._cluster._request(
+                async with self._cluster._request(
                     "POST",
                     "rows",
                     params=params,
@@ -650,8 +710,8 @@ class RestWriter:
                     headers={"Content-Type": _ARROW_STREAM},
                 ) as response:
                     if not response.is_success:
-                        self._cluster._raise_http_error(response)
-                    response.read()
+                        await self._cluster._raise_http_error(response)
+                    await response.aread()
 
 
 def _row_bodies(
