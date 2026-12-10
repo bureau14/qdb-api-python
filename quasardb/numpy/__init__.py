@@ -1248,10 +1248,55 @@ async def stream_query_async(
 ) -> AsyncGenerator[
     Tuple[NDArrayAny, Union[Dict[str, MaskedArrayAny], List[MaskedArrayAny]]], None
 ]:
-    """Yield (index, columns) batches using the same index semantics as stream_query().
+    """
+    Execute a query and stream the results as numpy arrays. Returns an async generator
+    yielding one `(index, dict | list[np.array])` pair per batch, with the same
+    shape `query_async()` returns. Useful when traversing a large result set which
+    does not fit into memory.
 
-    Use async for to iterate. After an early break, await the generator's
-    aclose() method to release the REST response immediately.
+    Parameters:
+    -----------
+
+    cluster : quasardb.RestCluster
+      Only available on RestCluster connections
+
+    query : str
+      The query to execute.
+
+    index : optional[str | int]
+      If provided, resolves column and uses that as the index. If string (e.g.
+      `$timestamp`), uses that column as the index. If int (e.g. `1`), looks up
+      the column based on that offset. A masked value in a named index column
+      raises ValueError at the offending batch.
+      If not provided, the default index is a running 0..n-1 that continues
+      across batches.
+
+    dict : bool
+      If true, returns data arrays as a dict, otherwise a list of np.arrays.
+      Defaults to False.
+
+    batch_size : optional[int]
+      The maximum number of rows per yielded batch. If unset, uses 2^16 (65536)
+      rows as batch size by default.
+      The REST server accepts integer batch sizes from 2048
+      through 65536 rows, inclusive, and may return fewer rows in any batch.
+
+    Returns:
+    --------
+
+    async_iterator[tuple[numpy.ndarray, dict[str, numpy.ma.MaskedArray] | list[numpy.ma.MaskedArray]]]
+      One (index, columns) pair per batch. Dtypes are stable across batches
+      because the schema is probed once when the stream is opened. Empty
+      results yield zero batches. Results with duplicate column names collapse
+      to the last occurrence.
+
+    Examples:
+    ---------
+
+    >>> async for idx, cols in qdbnp.stream_query_async(
+    ...     conn, "SELECT * FROM my_table", dict=True
+    ... ):
+    ...     process(idx, cols)
     """
     offset = 0
     async with cluster.stream_query_async(
@@ -1272,7 +1317,7 @@ async def query_async(
     dict: bool = False,
 ) -> Tuple[NDArrayAny, Union[Dict[str, MaskedArrayAny], List[MaskedArrayAny]]]:
     """
-    Execute a query asynchronously and return the results as numpy arrays. The shape of the return value
+    Execute a query and return the results as numpy arrays. The shape of the return value
     is always:
 
       tuple[index, dict | list[np.array]]
@@ -1283,13 +1328,11 @@ async def query_async(
 
     Results with duplicate column names collapse to the last occurrence.
 
-    Requires Python 3.11 or newer.
-
     Parameters:
     -----------
 
     cluster : quasardb.RestCluster
-      Active connection to the QuasarDB cluster
+      Only available on RestCluster connections
 
     query : str
       The query to execute.

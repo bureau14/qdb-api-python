@@ -98,10 +98,45 @@ async def stream_query_async(
     index: Optional[Union[str, int]] = None,
     batch_size: Optional[int] = 2**16,
 ) -> AsyncGenerator[pd.DataFrame, None]:
-    """Yield DataFrames using the same index semantics as stream_query().
+    """
+    Execute a query and stream the results as pandas DataFrames. Returns an
+    async generator yielding one DataFrame per batch. Useful when traversing a
+    large result set which does not fit into memory.
 
-    Use async for to iterate. After an early break, await the generator's
-    aclose() method to release the REST response immediately.
+    Empty results and DML statements yield zero batches (an empty
+    generator). Dtypes and the column set are stable across batches because
+    the schema is probed once when the stream is opened.
+
+    Parameters:
+    -----------
+
+    cluster : quasardb.RestCluster
+      Only available on RestCluster connections.
+
+    query : str
+      The query to execute.
+
+    index : optional[str | int]
+      If a string (e.g. `$timestamp`), that column becomes the DataFrame
+      index, named after it; a masked/null value in it raises ValueError at
+      the offending batch. If an int, selects the index column by position
+      and the index is named after that argument.
+      If not provided, the index is a running 0..n-1 named "$index" that
+      continues across batches, so concatenating all batches reproduces
+      `query_async()`.
+
+    batch_size : optional[int]
+      The maximum number of rows per yielded DataFrame. If unset, uses 2^16
+      (65536) rows as batch size by default.
+      The REST server accepts integer batch sizes
+      from 2048 through 65536 rows, inclusive. Any DataFrame may contain fewer
+      rows than requested.
+
+    Examples:
+    ---------
+
+    >>> async for df in qdbpd.stream_query_async(conn, "SELECT * FROM my_table"):
+    ...     process(df)
     """
     name = "$index" if index is None else index
     stream = qdbnp.stream_query_async(
@@ -120,18 +155,15 @@ async def query_async(
     index: Optional[Union[str, int]] = None,
 ) -> pd.DataFrame:
     """
-    Execute *query* asynchronously and return the result as a pandas DataFrame.
+    Execute *query* and return the result as a pandas DataFrame.
 
-    Concatenates the async query batches. If the query yields no batches,
-    returns an empty DataFrame with a named datetime index. Prefer
+    Equivalent to concatenating all `stream_query_async()` batches; prefer
     `stream_query_async()` when the result may not fit into memory.
-
-    Requires Python 3.11 or newer.
 
     Parameters
     ----------
     cluster : quasardb.RestCluster
-        Active connection to the QuasarDB cluster.
+        Only available on RestCluster connections.
 
     query : str
         The query to execute.
