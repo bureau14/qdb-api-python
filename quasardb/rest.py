@@ -1,5 +1,3 @@
-"""Query QuasarDB over HTTP using synchronous or asynchronous REST connections."""
-
 from __future__ import annotations
 
 import asyncio
@@ -16,7 +14,6 @@ from typing import (
     Any,
     AsyncGenerator,
     AsyncIterator,
-    Callable,
     Coroutine,
     Dict,
     Generator,
@@ -388,7 +385,7 @@ class RestCluster:
         if batch_size <= 0:
             raise InvalidArgumentError("REST batch_size must be positive")
         async with self._post_query(query, batch_size) as response:
-            async with contextlib.aclosing(_astream_batches(response)) as batches:
+            async with contextlib.aclosing(_stream_batches(response)) as batches:
                 yield batches
 
     @contextmanager
@@ -519,7 +516,57 @@ async def _anext_or_none(
     return await anext(batches, None)
 
 
-async def _astream_batches(
+class _ResponseChunks:
+    """Supply a worker thread with chunks from an asynchronous HTTP response."""
+
+    def __init__(self, response: httpx.Response, loop: asyncio.AbstractEventLoop):
+        self._loop = loop
+        self._chunks = response.aiter_raw()
+        self._closed = False
+        self._pending: Optional[asyncio.Task[Any]] = None
+
+    async def _read(self) -> Optional[bytes]:
+        # A worker can request a chunk just before cancellation. The loop checks
+        # for cancellation and registers this task before yielding, so cancel()
+        # either prevents the read or finds the task that needs interrupting.
+        if self._closed:
+            raise asyncio.CancelledError()
+        self._pending = asyncio.current_task()
+        try:
+            return await anext(self._chunks, None)
+        finally:
+            self._pending = None
+
+    def __iter__(self) -> Iterator[bytes]:
+        while True:
+            chunk = asyncio.run_coroutine_threadsafe(self._read(), self._loop).result()
+            if chunk is None:
+                return
+            yield chunk
+
+    def cancel(self) -> None:
+        """Stop current and future reads on the response's event loop."""
+        self._closed = True
+        if self._pending is not None:
+            self._pending.cancel()
+
+
+def _decode_arrow_batches(
+    response: httpx.Response, chunks: Iterator[bytes]
+) -> Generator[Dict[str, MaskedArrayAny], None, None]:
+    """Decode nonempty Arrow batches into NumPy masked arrays."""
+    with io.BufferedReader(_ArrowInput(chunks)) as source:
+        with pa.ipc.open_stream(source) as reader:
+            logger.debug("REST query stream opened")
+            for batch in _iter_arrow_batches(reader, response, chunks):
+                if batch.num_rows:
+                    yield {
+                        name: _masked_array(column)
+                        for name, column in zip(batch.schema.names, batch.columns)
+                    }
+
+
+async def _stream_batches(
     response: httpx.Response,
 ) -> AsyncGenerator[Dict[str, MaskedArrayAny], None]:
     """Yield each nonempty Arrow batch as NumPy masked arrays."""
@@ -527,82 +574,36 @@ async def _astream_batches(
     # the caller waiting for the last byte and buffer the entire result in memory.
     # PyArrow reads in a worker because a blocking read on the event loop would
     # prevent HTTPX from delivering the chunk that PyArrow is waiting for.
-    # 1. Let the reader request each HTTP chunk from the loop that owns the response.
-    # 2. If a read is cancelled, stop fetching chunks and wait for the worker to exit.
-    # 3. Read one batch per request and convert its columns on the caller's loop.
+    #
+    # 1. Supply HTTP chunks on demand through the event loop.
+    # 2. Decode and convert one nonempty batch per caller request.
+    # 3. On cancellation, stop fetching HTTP chunks and wait for the worker
+    #    before closing the decoder. The query context then closes the response.
 
-    # 1. Fetch chunks on the HTTP response's loop.
+    # 1. Supply HTTP chunks on demand.
     loop = asyncio.get_running_loop()
-    chunks = response.aiter_raw()
-    reads_closed = False
-    pending_read: Optional[asyncio.Task[Any]] = None
-
-    async def pull_response_chunk() -> Optional[bytes]:
-        nonlocal pending_read
-        # Both fields belong to the event-loop thread. A fetch submitted just
-        # after cancellation must not start another HTTP read.
-        if reads_closed:
-            raise asyncio.CancelledError()
-        pending_read = asyncio.current_task()
-        try:
-            return await anext(chunks, None)
-        finally:
-            pending_read = None
-
-    def blocking_chunks() -> Iterator[bytes]:
+    chunks = _ResponseChunks(response, loop)
+    with closing(_decode_arrow_batches(response, iter(chunks))) as batches:
+        # 2. Decode and convert one batch per request.
         while True:
-            chunk = asyncio.run_coroutine_threadsafe(
-                pull_response_chunk(), loop
-            ).result()
-            if chunk is None:
-                return
-            yield chunk
-
-    def decode_arrow_batches() -> Generator[pa.RecordBatch, None, None]:
-        sync_chunks = blocking_chunks()
-        with io.BufferedReader(_ArrowInput(sync_chunks)) as source:
-            with pa.ipc.open_stream(source) as reader:
-                logger.debug("REST query stream opened")
-                yield from _iter_arrow_batches(reader, response, sync_chunks)
-
-    # 2. Wait for the worker before releasing its input on cancellation.
-    async def run_in_worker(function: Callable[..., Any], *args: Any) -> Any:
-        nonlocal reads_closed
-        worker_task = asyncio.create_task(asyncio.to_thread(function, *args))
-        try:
-            return await asyncio.shield(worker_task)
-        except asyncio.CancelledError:
-            reads_closed = True
-            if pending_read is not None:
-                # Cancel the actual asyncio task, not the concurrent Future.
-                # The worker must wait for async network cleanup to finish.
-                pending_read.cancel()
-            # Cancelling to_thread cannot stop its Python thread. Join it while
-            # the loop still runs, before closing its reader or HTTP response.
-            while not worker_task.done():
-                try:
-                    await asyncio.shield(worker_task)
-                except asyncio.CancelledError:
-                    pass
-                except Exception:
-                    break
-            if not worker_task.cancelled():
-                worker_task.exception()  # Retrieve an error; preserve caller cancellation.
-            raise
-
-    # 3. Read and convert one batch per request.
-    arrow_batches = decode_arrow_batches()
-    try:
-        while True:
-            # Never propagate StopIteration through an asyncio Future.
-            batch = await run_in_worker(next, arrow_batches, None)
+            # The default keeps StopIteration from crossing the asyncio Future.
+            worker = loop.run_in_executor(None, next, batches, None)
+            try:
+                # The future must track the worker until it releases the decoder.
+                batch = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # 3. Stop HTTP reads before closing the decoder.
+                chunks.cancel()
+                while not worker.done():
+                    try:
+                        await asyncio.wait([worker])
+                    except asyncio.CancelledError:
+                        # Repeated cancellation can interrupt the wait while the
+                        # worker still owns the decoder.
+                        continue
+                if not worker.cancelled():
+                    worker.exception()  # Preserve the caller's cancellation.
+                raise
             if batch is None:
                 return
-            if batch.num_rows:
-                yield {
-                    name: _masked_array(column)
-                    for name, column in zip(batch.schema.names, batch.columns)
-                }
-    finally:
-        reads_closed = True
-        await run_in_worker(arrow_batches.close)
+            yield batch

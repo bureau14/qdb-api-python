@@ -1,4 +1,4 @@
-"""Exercise REST queries and connection lifetime against a live cluster."""
+"""Real service tests for transport dispatch and REST authentication/lifecycle."""
 
 import json
 
