@@ -494,21 +494,6 @@ def _masked_array(array: pa.Array) -> MaskedArrayAny:
     return np.ma.array(data, mask=mask, copy=False)
 
 
-def _iter_arrow_batches(
-    reader: pa.RecordBatchReader, response: httpx.Response, chunks: Iterator[bytes]
-) -> Iterator[pa.RecordBatch]:
-    yield from reader
-    # Arrow stops at its marker. Finish an explicitly framed HTTP body
-    # so HTTPX checks its terminator and can reuse the socket.
-    headers = response.headers
-    if (
-        "content-length" in headers
-        or "chunked" in headers.get("transfer-encoding", "").lower()
-    ):
-        for _ in chunks:
-            pass
-
-
 async def _anext_or_none(
     batches: AsyncIterator[Dict[str, MaskedArrayAny]],
 ) -> Optional[Dict[str, MaskedArrayAny]]:
@@ -558,12 +543,22 @@ def _decode_arrow_batches(
     with io.BufferedReader(_ArrowInput(chunks)) as source:
         with pa.ipc.open_stream(source) as reader:
             logger.debug("REST query stream opened")
-            for batch in _iter_arrow_batches(reader, response, chunks):
+            for batch in reader:
                 if batch.num_rows:
                     yield {
                         name: _masked_array(column)
                         for name, column in zip(batch.schema.names, batch.columns)
                     }
+
+            # Arrow stops at its marker. Finish an explicitly framed HTTP body
+            # so HTTPX checks its terminator and can reuse the socket.
+            headers = response.headers
+            if (
+                "content-length" in headers
+                or "chunked" in headers.get("transfer-encoding", "").lower()
+            ):
+                for _ in chunks:
+                    pass
 
 
 async def _stream_batches(
