@@ -33,6 +33,7 @@ import time
 import warnings
 from typing import (
     Any,
+    AsyncGenerator,
     Dict,
     Iterable,
     Iterator,
@@ -1235,6 +1236,118 @@ def _concat_query_batches(
 
     ls = [cast(List[MaskedArrayAny], x[1]) for x in xs]
     return idx, [_concat_masked(list(cols)) for cols in zip(*ls)]
+
+
+async def stream_query_async(
+    cluster: quasardb.RestCluster,
+    query: str,
+    *,
+    index: Optional[Union[str, int]] = None,
+    dict: bool = False,
+    batch_size: Optional[int] = 2**16,
+) -> AsyncGenerator[
+    Tuple[NDArrayAny, Union[Dict[str, MaskedArrayAny], List[MaskedArrayAny]]], None
+]:
+    """
+    Execute a query and stream the results as numpy arrays. Returns an async generator
+    yielding one `(index, dict | list[np.array])` pair per batch, with the same
+    shape `query_async()` returns. Useful when traversing a large result set which
+    does not fit into memory.
+
+    Parameters:
+    -----------
+
+    cluster : quasardb.RestCluster
+      Only available on RestCluster connections
+
+    query : str
+      The query to execute.
+
+    index : optional[str | int]
+      If provided, resolves column and uses that as the index. If string (e.g.
+      `$timestamp`), uses that column as the index. If int (e.g. `1`), looks up
+      the column based on that offset. A masked value in a named index column
+      raises ValueError at the offending batch.
+      If not provided, the default index is a running 0..n-1 that continues
+      across batches.
+
+    dict : bool
+      If true, returns data arrays as a dict, otherwise a list of np.arrays.
+      Defaults to False.
+
+    batch_size : optional[int]
+      The maximum number of rows per yielded batch. If unset, uses 2^16 (65536)
+      rows as batch size by default.
+      The REST server accepts integer batch sizes from 2048
+      through 65536 rows, inclusive, and may return fewer rows in any batch.
+
+    Returns:
+    --------
+
+    async_iterator[tuple[numpy.ndarray, dict[str, numpy.ma.MaskedArray] | list[numpy.ma.MaskedArray]]]
+      One (index, columns) pair per batch. Dtypes are stable across batches
+      because the schema is probed once when the stream is opened. Empty
+      results yield zero batches. Results with duplicate column names collapse
+      to the last occurrence.
+
+    Examples:
+    ---------
+
+    >>> async for idx, cols in qdbnp.stream_query_async(
+    ...     conn, "SELECT * FROM my_table", dict=True
+    ... ):
+    ...     process(idx, cols)
+    """
+    offset = 0
+    async with cluster.stream_query_async(
+        query, batch_size=2**16 if batch_size is None else batch_size
+    ) as stream:
+        async for batch in stream:
+            rows, columns = _xform_query_results(
+                list(batch.items()), index, dict, offset=offset
+            )
+            offset += rows.size
+            yield rows, columns
+
+
+async def query_async(
+    cluster: quasardb.RestCluster,
+    query: str,
+    index: Optional[Union[str, int]] = None,
+    dict: bool = False,
+) -> Tuple[NDArrayAny, Union[Dict[str, MaskedArrayAny], List[MaskedArrayAny]]]:
+    """
+    Execute a query and return the results as numpy arrays. The shape of the return value
+    is always:
+
+      tuple[index, dict | list[np.array]]
+
+
+    If `dict` is True, constructs a dict[str, np.array] where the key is the column name.
+    Otherwise, it returns a list of all the individual data arrays.
+
+    Results with duplicate column names collapse to the last occurrence.
+
+    Parameters:
+    -----------
+
+    cluster : quasardb.RestCluster
+      Only available on RestCluster connections
+
+    query : str
+      The query to execute.
+
+    index : optional[str | int]
+      If provided, resolves column and uses that as the index. If string (e.g. `$timestamp`), uses
+      that column as the index. If int (e.g. `1`), looks up the column based on that offset.
+
+    dict : bool
+      If true, returns data arrays as a dict, otherwise a list of np.arrays.
+      Defaults to False.
+
+    """
+    stream = stream_query_async(cluster, query, index=index, dict=dict)
+    return _concat_query_batches([batch async for batch in stream], dict)
 
 
 def query(

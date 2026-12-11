@@ -1,12 +1,25 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import datetime
 import io
 import json
 import logging
 import ssl
-from contextlib import contextmanager
-from typing import TYPE_CHECKING, Dict, Iterator, Optional
+import sys
+from contextlib import asynccontextmanager, closing, contextmanager
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncGenerator,
+    AsyncIterator,
+    Coroutine,
+    Dict,
+    Generator,
+    Iterator,
+    Optional,
+)
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -129,6 +142,15 @@ def _rest_base_url(uri: str, enable_encryption: bool) -> str:
 
 
 class RestCluster:
+    """Connection to the QuasarDB cluster through REST API
+
+    Entering the connection context or opening the first query authenticates the client.
+    Use an instance in one mode for its lifetime. Synchronous calls must use one
+    thread outside a running event loop. Asynchronous calls may run concurrently
+    on one event loop. Consume each stream inside its query context and close
+    all query contexts before closing the client.
+    """
+
     def __init__(
         self,
         uri: str,
@@ -152,8 +174,12 @@ class RestCluster:
         self._credentials = _credentials(
             user_name, user_private_key, user_security_file
         )
+        # Report the Python requirement when the caller opens a REST connection.
+        # Otherwise the first sync call raises AttributeError for asyncio.Runner.
+        if sys.version_info < (3, 11):
+            raise RuntimeError("REST connections require Python 3.11 or newer")
         self._uri = uri
-        self._client = httpx.Client(
+        self._client = httpx.AsyncClient(
             base_url=base_url,
             timeout=seconds,
             verify=(
@@ -163,26 +189,44 @@ class RestCluster:
             ),
             headers={"Accept-Encoding": "identity"},
         )
-        self._access_token = ""
-        self._refresh_token = ""
-        try:
-            self._authenticate()
-        except BaseException:
-            self.close()
-            raise
-        logger.debug(
-            "REST connection opened host=%s tls=%s",
-            self._client.base_url.host,
-            self._client.base_url.scheme == "https",
-        )
+        self._tokens: Dict[str, str] = {}
+        # Pooled connections outlive each call, so synchronous operations keep
+        # the same runner until the client closes.
+        self._runner: Optional[asyncio.Runner] = None
+        # Authentication awaits HTTP responses while other queries can start.
+        # Serialize login and refresh so they update the shared tokens in order.
+        self._auth_lock = asyncio.Lock()
+
+    def _run(self, coroutine: Coroutine[Any, Any, Any]) -> Any:
+        """Run a coroutine synchronously and return its result or raise its error."""
+        # Runner can reject a coroutine before starting it. Close it on exit
+        # so that such a failure does not leave an unawaited coroutine.
+        with closing(coroutine):
+            if self._runner is None:
+                self._runner = asyncio.Runner(loop_factory=asyncio.new_event_loop)
+            return self._runner.run(coroutine)
+
+    async def _ensure_authenticated(self) -> None:
+        if not self.is_open():
+            raise InvalidHandleError("REST connection is closed")
+        async with self._auth_lock:
+            if not self._tokens:
+                await self._authenticate()
+                logger.debug(
+                    "REST connection opened host=%s tls=%s",
+                    self._client.base_url.host,
+                    self._client.base_url.scheme == "https",
+                )
 
     @staticmethod
-    def _raise_http_error(response: httpx.Response, *, query: bool = False) -> None:
+    async def _raise_http_error(
+        response: httpx.Response, *, query: bool = False
+    ) -> None:
         """Raise the API exception with the server's error detail, if available."""
         status = response.status_code
         message = "REST HTTP {}".format(status)
         try:
-            problem = json.loads(response.read())
+            problem = json.loads(await response.aread())
         except (OSError, httpx.HTTPError, ValueError):
             problem = None
         detail = problem.get("detail") if isinstance(problem, dict) else None
@@ -194,18 +238,18 @@ class RestCluster:
             raise InvalidQueryError(message)
         raise Error(message)
 
-    def _authenticate(self, *, refresh: bool = False) -> None:
+    async def _authenticate(self, *, refresh: bool = False) -> None:
         """Log in, or refresh when refresh=True. A 401 from refresh falls back to login."""
         if refresh:
-            response = self._client.post(
-                "auth/refresh", json={"refresh_token": self._refresh_token}
+            response = await self._client.post(
+                "auth/refresh", json={"refresh_token": self._tokens["refresh_token"]}
             )
             if response.status_code == 401:
-                response = self._client.post("auth/login", json=self._credentials)
+                response = await self._client.post("auth/login", json=self._credentials)
         else:
-            response = self._client.post("auth/login", json=self._credentials)
+            response = await self._client.post("auth/login", json=self._credentials)
         if response.status_code != 200:
-            self._raise_http_error(response)
+            await self._raise_http_error(response)
 
         try:
             tokens = response.json()
@@ -217,19 +261,23 @@ class RestCluster:
             isinstance(access, str) and access and isinstance(renewal, str) and renewal
         ):
             raise Error("Unable to read REST authentication response")
-        self._access_token, self._refresh_token = access, renewal
+        self._tokens = {"access_token": access, "refresh_token": renewal}
 
-    @contextmanager
-    def _post_query(self, query: str, batch_size: int) -> Iterator[httpx.Response]:
+    @asynccontextmanager
+    async def _post_query(
+        self, query: str, batch_size: int
+    ) -> AsyncIterator[httpx.Response]:
         """Close the first unauthorized response before refreshing and retrying once."""
+        await self._ensure_authenticated()
         body = query.encode("utf-8")
         for attempt in range(2):
+            tokens = self._tokens
             headers = {
                 "Content-Type": "text/plain",
                 "Accept": "application/vnd.apache.arrow.stream",
-                "Authorization": "Bearer " + self._access_token,
+                "Authorization": "Bearer " + tokens["access_token"],
             }
-            with self._client.stream(
+            async with self._client.stream(
                 "POST",
                 "query",
                 params={"batch_size": batch_size},
@@ -240,21 +288,51 @@ class RestCluster:
                     yield response
                     return
                 if response.status_code != 401 or attempt:
-                    self._raise_http_error(response, query=True)
+                    await self._raise_http_error(response, query=True)
             # An interrupted query may already have taken effect. Only a 401 is replayed.
-            self._authenticate(refresh=True)
+            async with self._auth_lock:
+                # Refresh only if this request used the current token pair. Another
+                # request may already have refreshed it. Each refresh installs a new
+                # dictionary even when the server returns identical token strings.
+                if self._tokens is tokens:
+                    await self._authenticate(refresh=True)
 
-    def close(self) -> None:
+    async def aclose(self) -> None:
         if self._client.is_closed:
             return
         self._credentials.clear()
-        self._access_token = ""
-        self._refresh_token = ""
-        self._client.close()
+        self._tokens = {}
+        await self._client.aclose()
         logger.debug("REST connection closed")
 
-    def __enter__(self) -> RestCluster:
+    def close(self) -> None:
+        try:
+            if not self._client.is_closed:
+                self._run(self.aclose())
+        finally:
+            # HTTPX closes while its loop can still service transport cleanup.
+            if self._runner is not None:
+                self._runner.close()
+
+    async def __aenter__(self) -> RestCluster:
+        try:
+            await self._ensure_authenticated()
+        except BaseException:
+            await self.aclose()
+            raise
         return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        await self.aclose()
+
+    def __enter__(self) -> RestCluster:
+        if not self.is_open():
+            raise InvalidHandleError("REST connection is closed")
+        try:
+            return self._run(self.__aenter__())
+        except BaseException:
+            self.close()
+            raise
 
     def __exit__(self, exc_type: object, exc_value: object, exc_tb: object) -> None:
         self.close()
@@ -264,6 +342,54 @@ class RestCluster:
 
     def uri(self) -> str:
         return self._uri
+
+    @asynccontextmanager
+    async def stream_query_async(
+        self, query: str, *, batch_size: int = 2048
+    ) -> AsyncIterator[AsyncIterator[Dict[str, MaskedArrayAny]]]:
+        """Stream REST query results as batches of NumPy masked arrays.
+
+        Enter the returned context manager with ``async with`` and iterate asynchronously over the
+        batches inside the block. Exiting the block closes the HTTP response.
+        Arrays from batches already yielded remain valid after the block exits.
+
+        Parameters
+        ----------
+        query : str
+            The query to execute.
+        batch_size : int, optional
+            Maximum number of rows per batch. Defaults to 2048. The REST server
+            accepts integers from 2048 through 65536, inclusive. Any batch may
+            contain fewer rows than requested. With batch_size=0
+            raises InvalidArgumentError before sending the query
+
+        Returns
+        -------
+        context manager
+            On entry, yields an iterator over nonempty batches. Each batch is a
+            dict mapping column names to NumPy masked arrays. An empty result
+            yields no batches.
+
+            The mask comes from Arrow's validity bitmap. Valid NaN and INT64_MIN
+            values remain unmasked, and typed all-null columns retain their
+            Arrow-derived NumPy dtype. The native reader masks these sentinel
+            values and uses float64 for entirely null result columns.
+
+        Examples
+        --------
+        >>> async with conn.stream_query_async("SELECT price FROM trades", batch_size=4096) as batches:
+        ...     async for batch in batches:
+        ...         process(batch["price"])
+        """
+        if not self.is_open():
+            raise InvalidHandleError("REST connection is closed")
+        if not isinstance(batch_size, int):
+            raise TypeError("batch_size must be an integer")
+        if batch_size <= 0:
+            raise InvalidArgumentError("REST batch_size must be positive")
+        async with self._post_query(query, batch_size) as response:
+            async with contextlib.aclosing(_stream_batches(response)) as batches:
+                yield batches
 
     @contextmanager
     def stream_query(
@@ -305,16 +431,25 @@ class RestCluster:
         """
         if not self.is_open():
             raise InvalidHandleError("REST connection is closed")
-        if not isinstance(batch_size, int):
-            raise TypeError("batch_size must be an integer")
-        if batch_size <= 0:
-            raise InvalidArgumentError("REST batch_size must be positive")
-        with self._post_query(query, batch_size) as response:
-            chunks = response.iter_raw()
-            source = io.BufferedReader(_ArrowInput(chunks))
-            with source, pa.ipc.open_stream(source) as reader:
-                logger.debug("REST query stream opened")
-                yield _stream_batches(reader, response, chunks)
+        # The response stays open on the same loop across successive next() calls.
+        manager = self.stream_query_async(query, batch_size=batch_size)
+        with contextlib.ExitStack() as stack:
+            batches = self._run(manager.__aenter__())
+
+            def exit_query(exc_type, exc_value, traceback):
+                # The async context receives any exception from the caller's with block.
+                return self._run(manager.__aexit__(exc_type, exc_value, traceback))
+
+            stack.push(exit_query)
+
+            def iterate() -> Generator[Dict[str, MaskedArrayAny], None, None]:
+                while True:
+                    batch = self._run(_anext_or_none(batches))
+                    if batch is None:
+                        return
+                    yield batch
+
+            yield stack.enter_context(closing(iterate()))
 
 
 _fixed_width_dtypes = {pa.int64(): np.dtype("int64"), pa.float64(): np.dtype("float64")}
@@ -362,23 +497,111 @@ def _masked_array(array: pa.Array) -> MaskedArrayAny:
     return np.ma.array(data, mask=mask, copy=False)
 
 
-def _stream_batches(
-    reader: pa.RecordBatchReader,
+async def _anext_or_none(
+    batches: AsyncIterator[Dict[str, MaskedArrayAny]],
+) -> Optional[Dict[str, MaskedArrayAny]]:
+    # Runner.run needs a coroutine on Python 3.11/3.12/3.13, not just any awaitable.
+    return await anext(batches, None)
+
+
+class _ResponseChunks:
+    """Supply a worker thread with chunks from an asynchronous HTTP response."""
+
+    def __init__(self, response: httpx.Response, loop: asyncio.AbstractEventLoop):
+        self._loop = loop
+        self._chunks = response.aiter_raw()
+        self._closed = False
+        self._pending: Optional[asyncio.Task[Any]] = None
+
+    async def _read(self) -> Optional[bytes]:
+        # A worker can request a chunk just before cancellation. The loop checks
+        # for cancellation and registers this task before yielding, so cancel()
+        # either prevents the read or finds the task that needs interrupting.
+        if self._closed:
+            raise asyncio.CancelledError()
+        self._pending = asyncio.current_task()
+        try:
+            return await anext(self._chunks, None)
+        finally:
+            self._pending = None
+
+    def __iter__(self) -> Iterator[bytes]:
+        while True:
+            chunk = asyncio.run_coroutine_threadsafe(self._read(), self._loop).result()
+            if chunk is None:
+                return
+            yield chunk
+
+    def cancel(self) -> None:
+        """Stop current and future reads on the response's event loop."""
+        self._closed = True
+        if self._pending is not None:
+            self._pending.cancel()
+
+
+def _decode_arrow_batches(
+    response: httpx.Response, chunks: Iterator[bytes]
+) -> Generator[Dict[str, MaskedArrayAny], None, None]:
+    """Decode nonempty Arrow batches into NumPy masked arrays."""
+    with io.BufferedReader(_ArrowInput(chunks)) as source:
+        with pa.ipc.open_stream(source) as reader:
+            logger.debug("REST query stream opened")
+            for batch in reader:
+                if batch.num_rows:
+                    yield {
+                        name: _masked_array(column)
+                        for name, column in zip(batch.schema.names, batch.columns)
+                    }
+
+            # Arrow stops at its marker. Finish an explicitly framed HTTP body
+            # so HTTPX checks its terminator and can reuse the socket.
+            headers = response.headers
+            if (
+                "content-length" in headers
+                or "chunked" in headers.get("transfer-encoding", "").lower()
+            ):
+                for _ in chunks:
+                    pass
+
+
+async def _stream_batches(
     response: httpx.Response,
-    chunks: Iterator[bytes],
-) -> Iterator[Dict[str, MaskedArrayAny]]:
-    for batch in reader:
-        if batch.num_rows:
-            yield {
-                name: _masked_array(column)
-                for name, column in zip(batch.schema.names, batch.columns)
-            }
-    # Arrow stops at its marker. Finish an explicitly framed HTTP body
-    # so HTTPX checks its terminator and can reuse the socket.
-    headers = response.headers
-    if (
-        "content-length" in headers
-        or "chunked" in headers.get("transfer-encoding", "").lower()
-    ):
-        for _ in chunks:
-            pass
+) -> AsyncGenerator[Dict[str, MaskedArrayAny], None]:
+    """Yield each nonempty Arrow batch as NumPy masked arrays."""
+    # Yield batches as the response arrives. Awaiting the whole body would keep
+    # the caller waiting for the last byte and buffer the entire result in memory.
+    # PyArrow reads in a worker because a blocking read on the event loop would
+    # prevent HTTPX from delivering the chunk that PyArrow is waiting for.
+    #
+    # 1. Supply HTTP chunks on demand through the event loop.
+    # 2. Decode and convert one nonempty batch per caller request.
+    # 3. On cancellation, stop fetching HTTP chunks and wait for the worker
+    #    before closing the decoder. The query context then closes the response.
+
+    # 1. Supply HTTP chunks on demand.
+    loop = asyncio.get_running_loop()
+    chunks = _ResponseChunks(response, loop)
+    with closing(_decode_arrow_batches(response, iter(chunks))) as batches:
+        # 2. Decode and convert one batch per request.
+        while True:
+            # The default keeps StopIteration from crossing the asyncio Future.
+            worker = loop.run_in_executor(None, next, batches, None)
+            try:
+                # The future must track the worker until it releases the decoder.
+                batch = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # 3. Stop HTTP reads before closing the decoder.
+                chunks.cancel()
+                while not worker.done():
+                    try:
+                        await asyncio.wait([worker])
+                    except asyncio.CancelledError:
+                        # Repeated cancellation can interrupt the wait while the
+                        # worker still owns the decoder.
+                        continue
+                if not worker.cancelled():
+                    worker.exception()  # Preserve the caller's cancellation.
+                raise
+            if batch is None:
+                return
+            yield batch

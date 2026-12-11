@@ -63,24 +63,27 @@ def test_native_rejects_rest_option(qdbd_settings):
 def test_query_refreshes_token_and_retries_login(rest_connection):
     conn = rest_connection
     # A rejected access token triggers a refresh and retries the query.
-    conn._access_token = "invalid-access-token"
+    conn._tokens["access_token"] = "invalid-access-token"
     assert _answer(conn) == [42]
-    assert conn._access_token != "invalid-access-token"
+    assert conn._tokens["access_token"] != "invalid-access-token"
 
     # A rejected refresh token makes the client log in again before retrying.
-    conn._access_token = "invalid-access-token"
-    conn._refresh_token = "invalid-refresh-token"
+    conn._tokens["access_token"] = "invalid-access-token"
+    conn._tokens["refresh_token"] = "invalid-refresh-token"
     assert _answer(conn) == [42]
-    assert conn._refresh_token != "invalid-refresh-token"
+    assert conn._tokens["refresh_token"] != "invalid-refresh-token"
 
 
+@conftest.override_cluster_endpoints(transports=("rest-https",), security=("insecure",))
 @pytest.mark.parametrize(
     "options", [{}, {"verify": True}], ids=["default", "verify-true"]
 )
-def test_https_verification_rejects_self_signed_certificate(options):
-    with pytest.raises(httpx.ConnectError) as exc:
-        quasardb.Cluster("https://127.0.0.1:40443", **options)
-    assert "certificate verify failed" in str(exc.value).lower()
+def test_https_verification_rejects_self_signed_certificate(cluster_settings, options):
+    conn = quasardb.Cluster(cluster_settings["uri"], **options)
+    with pytest.raises(httpx.ConnectError, match="(?i)certificate verify failed"):
+        with conn:
+            pass
+    assert not conn.is_open()
 
 
 @pytest.mark.parametrize("constructor", ["Cluster", "RestCluster"])
