@@ -192,7 +192,7 @@ class RestCluster:
         self._tokens: Dict[str, str] = {}
         # Pooled connections outlive each call, so synchronous operations keep
         # the same runner until the client closes.
-        self._runner = asyncio.Runner(loop_factory=asyncio.new_event_loop)
+        self._runner: Optional[asyncio.Runner] = None
         # Authentication awaits HTTP responses while other queries can start.
         # Serialize login and refresh so they update the shared tokens in order.
         self._auth_lock = asyncio.Lock()
@@ -202,6 +202,8 @@ class RestCluster:
         # Runner can reject a coroutine before starting it. Close it on exit
         # so that such a failure does not leave an unawaited coroutine.
         with closing(coroutine):
+            if self._runner is None:
+                self._runner = asyncio.Runner(loop_factory=asyncio.new_event_loop)
             return self._runner.run(coroutine)
 
     async def _ensure_authenticated(self) -> None:
@@ -309,7 +311,8 @@ class RestCluster:
                 self._run(self.aclose())
         finally:
             # HTTPX closes while its loop can still service transport cleanup.
-            self._runner.close()
+            if self._runner is not None:
+                self._runner.close()
 
     async def __aenter__(self) -> RestCluster:
         try:
