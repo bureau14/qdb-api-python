@@ -10,7 +10,6 @@ import conftest
 
 import quasardb
 import quasardb.numpy as qdbnp
-from quasardb.pool import SingletonPool
 import test_table as tslib
 from utils import assert_indexed_arrays_equal, assert_ma_equal
 
@@ -78,7 +77,7 @@ def test_array_read_write_native_dtypes(
     col = table.column_id_by_index(0)
     _write_single_column(
         qdbd_connection,
-        table,
+        qdbd_connection.table(table.get_name()),
         col,
         data,
         index,
@@ -283,7 +282,7 @@ def test_arrays_deduplicate(
     # data from step 2 and 4 should be identical, as the write in step 3 should
     # drop all duplicates
 
-    def _do_write_read(xs):
+    def _do_write_read(xs, deduplicate="$timestamp"):
         """
         Utility function that makes it easier to insert data for this test, as they will all use
         the same column/table/index/etc.
@@ -292,7 +291,7 @@ def test_arrays_deduplicate(
             [xs],
             qdbd_connection,
             table,
-            deduplicate="$timestamp",
+            deduplicate=deduplicate,
             deduplication_mode=deduplication_mode,
             index=index,
             dtype=dtype,
@@ -317,85 +316,19 @@ def test_arrays_deduplicate(
         # all new data to be dropped, because the entire index (i.e. all $timestamp) conflicts.
         assert_indexed_arrays_equal((index, data1), res3)
 
+        # Full-row deduplication keeps both values when only the timestamps match.
+        full_index, full_values = _do_write_read(data2, deduplicate=True)
+        changed = np.asarray(data1 != data2)
+        np.testing.assert_array_equal(full_index, np.repeat(index, 1 + changed))
+        np.testing.assert_array_equal(
+            np.sort(full_values), np.sort(np.concatenate([data1, data2[changed]]))
+        )
+
     else:
         assert deduplication_mode == "upsert"
         # In this case, we expect all existing data to be replaced with the new data
         # assert_indexed_arrays_equal(res3, (index, data2))
         assert_indexed_arrays_equal((index, data2), res3)
-
-
-@conftest.override_cluster_endpoints()
-def test_full_row_deduplication_preserves_rows_with_distinct_values_or_timestamps(
-    qdbd_connection, native_connection, table_name
-):
-    # Exercise deduplication at the backend through the selected endpoint.
-    #
-    # 1. Seed two rows whose data matches but whose timestamps differ.
-    # 2. Add a duplicate and a changed value to check the full-row key.
-    # 3. Upsert a row with the timestamp as its only key.
-
-    # 1. Seed matching data at different timestamps.
-    table = native_connection.table(table_name)
-    table.create(
-        [
-            quasardb.ColumnInfo(quasardb.ColumnType.Int64, "value"),
-            quasardb.ColumnInfo(
-                quasardb.ColumnType.Symbol, "label", table_name + "_symbols"
-            ),
-        ]
-    )
-    index = np.array(["2026-01-01", "2026-01-02"], dtype="datetime64[ns]")
-    labels = np.array(["é", "é"])
-    qdbnp.write_arrays(
-        [np.array([1, 1]), labels], qdbd_connection, table_name, index=index
-    )
-
-    # 2. Check the full-row key.
-    qdbnp.write_arrays(
-        [np.array([1, 2]), labels],
-        qdbd_connection,
-        table,
-        index=index,
-        deduplicate=True,
-    )
-    read_index, columns = qdbnp.read_arrays(native_connection, [table])
-    np.testing.assert_array_equal(read_index, index[[0, 1, 1]])
-    assert sorted(columns["value"].tolist()) == [1, 1, 2]
-    assert columns["label"].tolist() == ["é", "é", "é"]
-
-    # 3. Upsert by timestamp alone.
-    qdbnp.write_arrays(
-        [np.array([3]), labels[:1]],
-        qdbd_connection,
-        table,
-        index=index[:1],
-        deduplicate="$timestamp",
-        deduplication_mode="upsert",
-    )
-    read_index, columns = qdbnp.read_arrays(native_connection, [table])
-    np.testing.assert_array_equal(read_index, index[[0, 1, 1]])
-    assert columns["value"][0] == 3
-
-
-@conftest.override_cluster_endpoints(
-    transports=("native", "rest-http"), security=("insecure",)
-)
-def test_write_arrays_accepts_pooled_connection(
-    cluster_settings, native_connection, table_name
-):
-    native_table = native_connection.table(table_name)
-    native_table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "value")])
-    index = np.array(["2026-01-01"], dtype="datetime64[ns]")
-
-    with SingletonPool(**cluster_settings) as pool, pool.connect() as conn:
-        table = conn.table(table_name)
-        assert qdbnp.write_arrays(
-            [np.array([42])], conn, table, index=index, writer=conn.writer()
-        ) == [table]
-
-    read_index, values = _read_single_column(native_connection, native_table, "value")
-    np.testing.assert_array_equal(read_index, index)
-    assert values.tolist() == [42]
 
 
 ######

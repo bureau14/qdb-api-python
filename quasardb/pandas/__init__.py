@@ -36,6 +36,7 @@ from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional, Tuple, U
 
 import quasardb
 import quasardb.numpy as qdbnp
+import quasardb.table_cache as table_cache
 from quasardb.quasardb import Cluster, Table
 from quasardb.typing import ClusterConnection, DType, MaskedArrayAny, Range, RangeSet
 
@@ -516,10 +517,9 @@ def write_dataframes(
 
     # Prepare each frame against the destination schema and let NumPy submit it.
     #
-    # 1. Resolve table handles once so the adapters can share the schema.
-    # 2. Create any requested tables, then prepare ordered columns and timestamps
+    # 1. Resolve table names, create any requested tables, and prepare each frame
     #    against the schema that actually exists.
-    # 3. Pass the prepared frames to NumPy for transport-specific submission.
+    # 2. Pass the prepared frames to NumPy for transport-specific submission.
 
     if isinstance(dfs, dict):
         dfs = list(dfs.items())
@@ -527,13 +527,12 @@ def write_dataframes(
     if shard_size is not None and create == False:
         raise ValueError("Invalid argument: shard size provided while create is False")
 
-    # 1. Resolve table handles.
-    dfs_ = [(qdbnp._resolve_write_table(table, cluster), df) for table, df in dfs]
-
     data_by_table = []
 
-    # 2. Prepare columns against the destination schema.
-    for table, df in dfs_:
+    # 1. Prepare columns against the destination schema.
+    for table, df in dfs:
+        if isinstance(table, str):
+            table = table_cache.lookup(table, cluster)
         logger.debug("quasardb.pandas.write_dataframe, create = %s", create)
         assert isinstance(df, pd.DataFrame)
 
@@ -548,17 +547,19 @@ def write_dataframes(
             )
             df = df.sort_index().reindex()
 
-        # Extract against the destination types because pandas may represent a
-        # sparse integer column as floats.
+        # We pass everything else to our qdbnp.write_arrays function, as generally speaking
+        # it is (much) more sensible to deal with numpy arrays than Pandas dataframes:
+        # pandas has the bad habit of wanting to cast data to different types if your data
+        # is sparse, most notably forcing sparse integer arrays to floating points.
 
         data = _extract_columns(df, cinfos)
         data["$timestamp"] = ma.masked_array(
             df.index.to_numpy(copy=False, dtype="datetime64[ns]")
-        )
+        )  # We cast to masked_array to enforce typing compliance
 
         data_by_table.append((table, data))
 
-    # 3. Submit the prepared frames.
+    # 2. Submit the prepared frames.
     kwargs["deprecation_stacklevel"] = kwargs.get("deprecation_stacklevel", 1) + 1
     return qdbnp.write_arrays(
         data_by_table,

@@ -767,25 +767,6 @@ def stream_arrays(
             yield _reader_batch_to_arrays(batch)
 
 
-def _resolve_write_table(
-    table: _WriteTableLike, cluster: ClusterConnection
-) -> _WriteTable:
-    """Resolve names and bind REST handles to the write connection."""
-    if isinstance(table, str):
-        return table_cache.lookup(table, cluster)
-
-    rest_cluster = getattr(cluster, "_rest_cluster", None)
-    if rest_cluster is None:
-        return table
-
-    from quasardb.rest import RestTable
-
-    # Pandas and NumPy can reuse the loaded schema on a handle from this session.
-    if isinstance(table, RestTable) and table._cluster is rest_cluster:
-        return table
-    return table_cache.lookup(table.get_name(), cluster)
-
-
 def write_arrays(
     data: Any,
     cluster: ClusterConnection,
@@ -813,10 +794,8 @@ def write_arrays(
     """
     Write multiple aligned numpy arrays to a table.
 
-    REST writes split each table's rows into requests of at most 64 MiB.
-    A request can commit before a later request fails. An ambiguous write
-    failure propagates without replay. REST writes reject truncate and
-    native-only options such as custom retry settings.
+    A REST write can span multiple requests. If a later request fails, earlier
+    rows may already be stored.
 
     Parameters:
     -----------
@@ -882,7 +861,7 @@ def write_arrays(
       The mode used for inserting data. Can be either a string or a `WriterPushMode` enumeration item.
       Available options:
       * `Truncate`: Truncate (also referred to as upsert) the data in-place. Will detect time range
-        to truncate from the time range inside the dataframe.
+        to truncate from the time range inside the dataframe. Available on native connections only.
       * `Async`: Uses asynchronous insertion API where commits are buffered server-side and
         acknowledged before they are written to disk. If you insert to the same table from
         multiple processes, setting this to True may improve performance.
@@ -895,12 +874,12 @@ def write_arrays(
     truncate: optional bool
       **DEPRECATED** - Use `push_mode=WriterPushMode.Truncate` instead.
       Truncate (also referred to as upsert) the data in-place. Will detect time range to truncate
-      from the time range inside the dataframe.
+      from the time range inside the dataframe. Available on native connections only.
 
       Defaults to False.
 
     truncate_range: optional tuple
-      Time range to truncate from the time range inside the dataframe.
+      Time range to truncate from the time range inside the dataframe. Available on native connections only.
 
     _async: optional bool
       **DEPRECATED** - Use `push_mode=WriterPushMode.Async` instead.
@@ -935,7 +914,8 @@ def write_arrays(
       Retries with exponential backoff, starts at 3 seconds, and doubles every retry attempt.
 
       Alternatively, a quasardb.RetryOptions object can be passed to more carefully fine-tune
-      retry behavior.
+      retry behavior. REST accepts only the default value and does not replay a write
+      after an ambiguous failure.
     """
 
     # Both transports share one preparation and submission flow.
@@ -997,24 +977,22 @@ def write_arrays(
     if writer is None:
         writer = cluster.writer()
 
-    rest_cluster = getattr(cluster, "_rest_cluster", None)
-    if rest_cluster is None:
+    native_writer = isinstance(writer, Writer)
+    if native_writer:
         push_data = quasardb.WriterData()
     else:
-        from quasardb.rest import RestWriter, _RestWriterData
+        from quasardb.rest import RestWriterData
 
-        if not isinstance(writer, RestWriter) or writer._cluster is not rest_cluster:
-            raise quasardb.InvalidArgumentError(
-                "REST writes require a writer from this connection"
-            )
-        push_data = _RestWriterData()
+        push_data = RestWriterData()
 
     ret: List[_WriteTable] = []
     n_rows = 0
 
     # 3. Prepare the columns in schema order.
     for table_, data_ in data:
-        table_ = _resolve_write_table(table_, cluster)
+        # Acquire reference to table_ if string is provided
+        if isinstance(table_, str):
+            table_ = table_cache.lookup(table_, cluster)
 
         cinfos = [(x.name, x.type) for x in table_.list_columns()]
         dtype_ = _coerce_dtype(dtype, cinfos)
@@ -1074,16 +1052,15 @@ def write_arrays(
         ret.append(table_)
 
     # 4. Submit the prepared batch.
-    # The writer owns transport-specific options, including native failure simulation.
+    # Forward extra kwargs to writer.push so callers can pass writer-specific
+    # options such as mock_failures when testing native retry behavior.
     push_kwargs = kwargs
     push_kwargs["deduplicate"] = deduplicate
     push_kwargs["deduplication_mode"] = deduplication_mode
     push_kwargs["push_mode"] = push_mode
     push_kwargs["write_through"] = write_through
-    push_kwargs["retries"] = (
-        _coerce_retries(retries) if rest_cluster is None else retries
-    )
-    if truncate_range or (rest_cluster is not None and truncate_range is not None):
+    push_kwargs["retries"] = _coerce_retries(retries) if native_writer else retries
+    if truncate_range or (not native_writer and truncate_range is not None):
         push_kwargs["range"] = truncate_range
 
     logger.debug("pushing %d rows", n_rows)

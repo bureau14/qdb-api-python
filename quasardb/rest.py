@@ -58,10 +58,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_ARROW_STREAM = "application/vnd.apache.arrow.stream"
+_arrow_stream = "application/vnd.apache.arrow.stream"
 # The REST server caps the complete ingest request body at 64 MiB.
-_MAX_ROWS_BODY_BYTES = 64 * 1024 * 1024
-_COLUMN_TYPES = {
+_max_rows_body_bytes = 64 * 1024 * 1024
+_column_types = {
     "blob": ColumnType.Blob,
     "double": ColumnType.Double,
     "int64": ColumnType.Int64,
@@ -69,8 +69,7 @@ _COLUMN_TYPES = {
     "symbol": ColumnType.Symbol,
     "timestamp": ColumnType.Timestamp,
 }
-_COLUMN_NAMES = {column_type: name for name, column_type in _COLUMN_TYPES.items()}
-_ARROW_TYPES = {
+_arrow_types = {
     ColumnType.Blob: pa.binary(),
     ColumnType.Double: pa.float64(),
     ColumnType.Int64: pa.int64(),
@@ -78,7 +77,7 @@ _ARROW_TYPES = {
     ColumnType.Symbol: pa.string(),
     ColumnType.Timestamp: pa.timestamp("ns"),
 }
-_PUSH_MODES = {
+_push_modes = {
     WriterPushMode.Async: "async",
     WriterPushMode.Fast: "fast",
     WriterPushMode.Transactional: "transactional",
@@ -437,7 +436,7 @@ class RestCluster:
             "query",
             params={"batch_size": batch_size},
             content=query.encode("utf-8"),
-            headers={"Content-Type": "text/plain", "Accept": _ARROW_STREAM},
+            headers={"Content-Type": "text/plain", "Accept": _arrow_stream},
         ) as response:
             if response.status_code != 200:
                 await self._raise_http_error(response, query=True)
@@ -509,16 +508,12 @@ class RestTable:
     def __init__(self, cluster: RestCluster, name: str) -> None:
         self._cluster = cluster
         self._name = name
-        self._columns: Optional[List[ColumnInfo]] = None
+        self._columns: Optional[List[Tuple[ColumnType, str, str]]] = None
         # A concurrent lookup must finish before creation invalidates the schema.
         self._schema_lock = asyncio.Lock()
 
     def get_name(self) -> str:
         return self._name
-
-    def list_columns(self) -> List[ColumnInfo]:
-        """Return the data columns in the order used for positional writes."""
-        return self._cluster._run(self.list_columns_async())
 
     async def list_columns_async(self) -> List[ColumnInfo]:
         """Return the data columns in the order used for positional writes."""
@@ -534,21 +529,15 @@ class RestTable:
                 # The REST schema includes the implicit index. Native list_columns
                 # exposes only data columns, in their positional write order.
                 self._columns = [
-                    ColumnInfo(
-                        _COLUMN_TYPES[col["type"]], col["name"], col.get("symtable", "")
-                    )
+                    (_column_types[col["type"]], col["name"], col.get("symtable", ""))
                     for col in json.loads(columns)["columns"]
                     if col["name"] != "$timestamp"
                 ]
-            return self._columns.copy()
+            return [ColumnInfo(*column) for column in self._columns]
 
-    def create(
-        self,
-        columns: Sequence[ColumnInfo],
-        shard_size: datetime.timedelta = datetime.timedelta(days=1),
-    ) -> None:
-        """Create the table, raising AliasAlreadyExistsError on a conflict."""
-        self._cluster._run(self.create_async(columns, shard_size))
+    def list_columns(self) -> List[ColumnInfo]:
+        """Return the data columns in the order used for positional writes."""
+        return self._cluster._run(self.list_columns_async())
 
     async def create_async(
         self,
@@ -556,9 +545,12 @@ class RestTable:
         shard_size: datetime.timedelta = datetime.timedelta(days=1),
     ) -> None:
         """Create the table, raising AliasAlreadyExistsError on a conflict."""
+        column_names = {
+            column_type: name for name, column_type in _column_types.items()
+        }
         payload_columns = []
         for column in columns:
-            info = {"name": column.name, "type": _COLUMN_NAMES[column.type]}
+            info = {"name": column.name, "type": column_names[column.type]}
             if column.type == ColumnType.Symbol:
                 info["symtable"] = column.symtable
             payload_columns.append(info)
@@ -568,8 +560,6 @@ class RestTable:
             "columns": payload_columns,
         }
         async with self._schema_lock:
-            # A conflicting table can have a different schema from the create request.
-            self._columns = None
             async with self._cluster._request(
                 "POST", "tables", json=payload
             ) as response:
@@ -579,13 +569,26 @@ class RestTable:
                     await self._cluster._raise_http_error(response)
                 await response.aread()
 
+    def create(
+        self,
+        columns: Sequence[ColumnInfo],
+        shard_size: datetime.timedelta = datetime.timedelta(days=1),
+    ) -> None:
+        """Create the table, raising AliasAlreadyExistsError on a conflict."""
+        self._cluster._run(self.create_async(columns, shard_size))
 
-class _RestWriterData:
+
+class RestWriterData:
+    """Stage table batches for RestWriter.push and RestWriter.push_async."""
+
     def __init__(self) -> None:
         self.batches: List[Tuple[RestTable, NDArrayTime, List[MaskedArrayAny]]] = []
 
     def append(
-        self, table: RestTable, index: NDArrayTime, columns: List[MaskedArrayAny]
+        self,
+        table: RestTable,
+        index: NDArrayTime,
+        columns: List[MaskedArrayAny],
     ) -> None:
         """Stage normalized arrays for REST submission."""
         # Native WriterData also requires nanoseconds. Casting integers here
@@ -609,7 +612,7 @@ class RestWriter:
         retries: Union[int, RetryOptions],
         options: Dict[str, Any],
     ) -> None:
-        if push_mode not in _PUSH_MODES:
+        if push_mode not in _push_modes:
             raise InvalidArgumentError(
                 f"REST writes do not support {push_mode} push mode"
             )
@@ -624,33 +627,9 @@ class RestWriter:
                 "Unsupported REST write options: " + ", ".join(options)
             )
 
-    def push(
-        self,
-        data: _RestWriterData,
-        *,
-        push_mode: WriterPushMode = WriterPushMode.Transactional,
-        deduplicate: Union[bool, List[str]] = False,
-        deduplication_mode: str = "drop",
-        write_through: bool = True,
-        retries: Union[int, RetryOptions] = 3,
-        **options: Any,
-    ) -> None:
-        """Submit rows by table. Earlier requests may commit if a later one fails."""
-        self._cluster._run(
-            self.push_async(
-                data,
-                push_mode=push_mode,
-                deduplicate=deduplicate,
-                deduplication_mode=deduplication_mode,
-                write_through=write_through,
-                retries=retries,
-                **options,
-            )
-        )
-
     async def push_async(
         self,
-        data: _RestWriterData,
+        data: RestWriterData,
         *,
         push_mode: WriterPushMode = WriterPushMode.Transactional,
         deduplicate: Union[bool, List[str]] = False,
@@ -680,9 +659,9 @@ class RestWriter:
             destination_columns = await table.list_columns_async()
             schema = pa.schema(
                 [("$table", pa.string()), ("$timestamp", pa.timestamp("ns"))]
-                + [(col.name, _ARROW_TYPES[col.type]) for col in destination_columns]
+                + [(col.name, _arrow_types[col.type]) for col in destination_columns]
             )
-            params = {"push-mode": _PUSH_MODES[push_mode]}
+            params = {"push-mode": _push_modes[push_mode]}
             if deduplicate is not False:
                 # The server requires explicit names in an enabled mode.
                 # TODO: Request a full-row option and an unambiguous column list
@@ -694,6 +673,7 @@ class RestWriter:
                 )
                 # The server splits the URL-decoded value on commas. Escaping
                 # a comma on the wire would still give the server two names.
+                # TODO: Ask the REST maintainer whether this restriction is intended.
                 if any("," in name for name in names):
                     raise InvalidArgumentError(
                         "REST deduplication column names cannot contain commas"
@@ -707,11 +687,35 @@ class RestWriter:
                     "rows",
                     params=params,
                     content=body,
-                    headers={"Content-Type": _ARROW_STREAM},
+                    headers={"Content-Type": _arrow_stream},
                 ) as response:
                     if not response.is_success:
                         await self._cluster._raise_http_error(response)
                     await response.aread()
+
+    def push(
+        self,
+        data: RestWriterData,
+        *,
+        push_mode: WriterPushMode = WriterPushMode.Transactional,
+        deduplicate: Union[bool, List[str]] = False,
+        deduplication_mode: str = "drop",
+        write_through: bool = True,
+        retries: Union[int, RetryOptions] = 3,
+        **options: Any,
+    ) -> None:
+        """Submit rows by table. Earlier requests may commit if a later one fails."""
+        self._cluster._run(
+            self.push_async(
+                data,
+                push_mode=push_mode,
+                deduplicate=deduplicate,
+                deduplication_mode=deduplication_mode,
+                write_through=write_through,
+                retries=retries,
+                **options,
+            )
+        )
 
 
 def _row_bodies(
@@ -755,7 +759,7 @@ def _serialize_rows(
     # 1. Check the mandatory fields.
     # The name bytes, UTF-8 offset and timestamp give a lower bound before
     # Arrow allocates buffers. Data columns and IPC framing can raise the size.
-    if len(index) * (len(name.encode("utf-8")) + 4 + 8) > _MAX_ROWS_BODY_BYTES:
+    if len(index) * (len(name.encode("utf-8")) + 4 + 8) > _max_rows_body_bytes:
         return None
 
     # 2. Encode and measure the record batch.
@@ -778,7 +782,7 @@ def _serialize_rows(
         return None
 
     batch = pa.RecordBatch.from_arrays(arrays, schema=schema)
-    if pa.ipc.get_record_batch_size(batch) > _MAX_ROWS_BODY_BYTES:
+    if pa.ipc.get_record_batch_size(batch) > _max_rows_body_bytes:
         return None
 
     # 3. Check the complete stream.
@@ -787,7 +791,7 @@ def _serialize_rows(
             stream.write_batch(batch)
         body = output.getvalue()
     # The batch size omits the stream schema and end marker.
-    return body.to_pybytes() if body.size <= _MAX_ROWS_BODY_BYTES else None
+    return body.to_pybytes() if body.size <= _max_rows_body_bytes else None
 
 
 _fixed_width_dtypes = {pa.int64(): np.dtype("int64"), pa.float64(): np.dtype("float64")}

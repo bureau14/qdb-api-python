@@ -50,10 +50,14 @@ def store(table: Table, table_name: Optional[str] = None) -> Table:
 
 
 def lookup(table_name: str, conn: ClusterConnection) -> Union[Table, RestTable]:
-    """Resolve a table name, caching native table handles."""
+    """
+    Retrieves a native table from _cache if it already exists. If it does not
+    exist, looks up the table from `conn` and puts it in the cache.
+    """
     rest_cluster = getattr(conn, "_rest_cluster", None)
     if rest_cluster is not None:
-        # A name alone cannot identify a REST handle across connections.
+        # Native store() eagerly retrieves metadata. REST handles load their schema
+        # on first use and belong to the connection that fetches it.
         return rest_cluster.table(table_name)
     if exists(table_name):
         return _cache[table_name]
