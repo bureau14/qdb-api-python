@@ -58,19 +58,19 @@ def override_cluster_endpoints(
     """Run an opted-in test on the selected transports and backends."""
     endpoints = []
     for transport in transports:
-        mark = pytest.mark.skipif(
-            transport != "native" and sys.version_info < (3, 11),
-            reason="REST connections require Python 3.11",
-        )
         for backend in security:
             endpoint = (transport, backend)
             name = "-".join(endpoint)
             if query_modes is None:
-                endpoints.append(pytest.param(endpoint, id=name, marks=mark))
+                endpoints.append(pytest.param(endpoint, id=name))
                 continue
             for mode in query_modes:
                 if mode == "async" and transport == "native":
                     continue
+                mark = pytest.mark.skipif(
+                    mode == "async" and sys.version_info < (3, 11),
+                    reason="AsyncRestCluster requires Python 3.11",
+                )
                 endpoints.append(
                     pytest.param(endpoint, mode, id=f"{name}-{mode}", marks=mark)
                 )
@@ -91,7 +91,7 @@ def adapter_query(query_mode, cluster_settings, qdbd_connection):
             return adapter.query(qdbd_connection, query, **kwargs)
 
         async def run():
-            async with quasardb.Cluster(**cluster_settings) as conn:
+            async with quasardb.AsyncRestCluster(**cluster_settings) as conn:
                 if stream:
                     batches = adapter.stream_query_async(conn, query, **kwargs)
                     return [batch async for batch in batches]
@@ -1127,3 +1127,11 @@ def mock_failure_options(mock_failure_count):
 def rest_connection(cluster_settings):
     with quasardb.Cluster(**cluster_settings) as conn:
         yield conn
+
+
+@pytest.fixture
+def async_rest_connection(cluster_settings):
+    """Leave entry and closure to the test so both run on its event loop."""
+    if sys.version_info < (3, 11):
+        pytest.skip("AsyncRestCluster requires Python 3.11")
+    return quasardb.AsyncRestCluster(**cluster_settings)

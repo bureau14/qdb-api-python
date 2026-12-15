@@ -107,7 +107,9 @@ def test_stream_query_batching_contract(
     assert len(batches[-1][column_name]) == remainder
 
 
-@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
+@conftest.override_cluster_endpoints(
+    transports=("rest-http", "rest-https"), query_modes=("sync", "async")
+)
 @pytest.mark.parametrize(
     ("reader_batch_size", "row_count"),
     [(2048, 3 * 2048 + 1), (65536, 100)],
@@ -115,6 +117,8 @@ def test_stream_query_batching_contract(
 )
 def test_rest_stream_query_batching_contract(
     rest_connection,
+    cluster_settings,
+    query_mode,
     native_connection,
     table,
     intervals,
@@ -126,7 +130,18 @@ def test_rest_stream_query_batching_contract(
     )
     column_name = qlib._column_name(table, "double")
     query = _select_column_query(table, column_name)
-    batches = _stream_batches(rest_connection, query, reader_batch_size)
+
+    async def collect():
+        async with quasardb.AsyncRestCluster(**cluster_settings) as conn:
+            async with conn.stream_query_async(
+                query, batch_size=reader_batch_size
+            ) as stream:
+                return [batch async for batch in stream]
+
+    if query_mode == "async":
+        batches = asyncio.run(collect())
+    else:
+        batches = _stream_batches(rest_connection, query, reader_batch_size)
 
     assert all(0 < len(batch[column_name]) <= reader_batch_size for batch in batches)
     assert_ma_equal(
@@ -351,7 +366,7 @@ def test_qdbnp_stream_query_equals_query(
     column_name = qlib._column_name(table, value_type)
     query = _select_column_query(table, column_name)
 
-    (expected_idx, expected_cols) = qdbnp.query(qdbd_connection, query, dict=True)
+    (expected_idx, expected_cols) = qdbnp.query(native_connection, query, dict=True)
 
     batches = adapter_query(qdbnp, query, stream=True, dict=True, batch_size=batch_size)
 
@@ -549,7 +564,7 @@ def test_qdbpd_query_all_value_types(
     column_name = qlib._column_name(table, value_type)
     query = _select_column_query(table, column_name)
 
-    expected = qdbpd.query(qdbd_connection, query)
+    expected = qdbpd.query(native_connection, query)
     batches = adapter_query(qdbpd, query, stream=True, batch_size=batch_size)
     assert len(batches) > 1
     assert all(0 < len(frame) <= batch_size for frame in batches)

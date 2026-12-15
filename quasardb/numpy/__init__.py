@@ -1143,7 +1143,7 @@ def stream_query(
     Parameters:
     -----------
 
-    cluster : quasardb.Cluster
+    cluster : quasardb.Cluster or quasardb.RestCluster
       Active connection to the QuasarDB cluster
 
     query : str
@@ -1239,7 +1239,7 @@ def _concat_query_batches(
 
 
 async def stream_query_async(
-    cluster: quasardb.RestCluster,
+    cluster: quasardb.AsyncRestCluster,
     query: str,
     *,
     index: Optional[Union[str, int]] = None,
@@ -1257,8 +1257,8 @@ async def stream_query_async(
     Parameters:
     -----------
 
-    cluster : quasardb.RestCluster
-      Only available on RestCluster connections
+    cluster : quasardb.AsyncRestCluster
+      Enter with ``async with quasardb.AsyncRestCluster(uri) as conn``.
 
     query : str
       The query to execute.
@@ -1293,10 +1293,12 @@ async def stream_query_async(
     Examples:
     ---------
 
-    >>> async for idx, cols in qdbnp.stream_query_async(
-    ...     conn, "SELECT * FROM my_table", dict=True
-    ... ):
-    ...     process(idx, cols)
+    >>> from contextlib import aclosing
+    >>> async with quasardb.AsyncRestCluster(uri) as conn:
+    ...     stream = qdbnp.stream_query_async(conn, "SELECT * FROM my_table", dict=True)
+    ...     async with aclosing(stream):
+    ...         async for idx, cols in stream:
+    ...             process(idx, cols)
     """
     offset = 0
     async with cluster.stream_query_async(
@@ -1311,7 +1313,7 @@ async def stream_query_async(
 
 
 async def query_async(
-    cluster: quasardb.RestCluster,
+    cluster: quasardb.AsyncRestCluster,
     query: str,
     index: Optional[Union[str, int]] = None,
     dict: bool = False,
@@ -1331,8 +1333,8 @@ async def query_async(
     Parameters:
     -----------
 
-    cluster : quasardb.RestCluster
-      Only available on RestCluster connections
+    cluster : quasardb.AsyncRestCluster
+      Enter with ``async with quasardb.AsyncRestCluster(uri) as conn``.
 
     query : str
       The query to execute.
@@ -1371,7 +1373,7 @@ def query(
     Parameters:
     -----------
 
-    cluster : quasardb.Cluster
+    cluster : quasardb.Cluster or quasardb.RestCluster
       Active connection to the QuasarDB cluster
 
     query : str

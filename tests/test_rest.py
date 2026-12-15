@@ -1,8 +1,12 @@
 """Exercise REST dispatch, authentication and streaming with live and controlled responses."""
 
 import asyncio
+import contextlib
 import json
+import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
 import httpx
@@ -10,6 +14,8 @@ import numpy as np
 import pytest
 import conftest
 import quasardb
+import quasardb.numpy as qdbnp
+import quasardb.pandas as qdbpd
 
 
 @pytest.mark.parametrize(
@@ -49,6 +55,7 @@ def test_cluster_selects_transport_by_uri_and_matches_direct_connection(
     assert isinstance(qdbd_connection, expected_type)
     if uri.startswith("http"):
         assert not hasattr(qdbd_connection, "table")
+        assert not hasattr(qdbd_connection, "stream_query_async")
     assert isinstance(qdbd_connection, quasardb.Cluster) == (
         expected_type is quasardb.quasardb.Cluster
     )
@@ -87,11 +94,8 @@ def test_query_refreshes_token_and_retries_login(rest_connection):
     "options", [{}, {"verify": True}], ids=["default", "verify-true"]
 )
 def test_https_verification_rejects_self_signed_certificate(cluster_settings, options):
-    conn = quasardb.Cluster(cluster_settings["uri"], **options)
     with pytest.raises(httpx.ConnectError, match="(?i)certificate verify failed"):
-        with conn:
-            pass
-    assert not conn.is_open()
+        quasardb.Cluster(cluster_settings["uri"], **options)
 
 
 @pytest.mark.parametrize("constructor", ["Cluster", "RestCluster"])
@@ -172,11 +176,16 @@ def test_connection_reusable_after_stream_exit(rest_connection):
 
 
 @conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
-def test_closed_connection_rejects_query(rest_connection):
+def test_rest_sync_lifecycle(rest_connection, cluster_settings):
+    assert rest_connection.is_open()
     rest_connection.close()
-    stream = rest_connection.stream_query("SELECT 1")
+    assert not rest_connection.is_open()
+    assert rest_connection.uri() == cluster_settings["uri"]
     with pytest.raises(quasardb.InvalidHandleError):
-        with stream:
+        with rest_connection:
+            pass
+    with pytest.raises(quasardb.InvalidHandleError):
+        with rest_connection.stream_query("SELECT 1"):
             pass
 
 
@@ -199,6 +208,156 @@ def test_rest_sentinels_are_values(rest_connection, query, kind):
             assert array[0] == -(2**63)
         else:
             assert np.isnan(array[0])
+
+
+def test_native_import_without_rest_dependencies():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+sys.modules["httpx"] = sys.modules["pyarrow"] = None
+import quasardb
+assert quasardb.Cluster
+assert "quasardb.rest" not in sys.modules
+""",
+        ],
+        check=True,
+    )
+
+
+@conftest.override_cluster_endpoints(transports=("rest-http",), security=("insecure",))
+def test_rest_sync_query_runs_inside_an_event_loop(cluster_settings):
+    # Jupyter already runs an event loop on the thread that executes notebook cells.
+    async def run():
+        with quasardb.Cluster(**cluster_settings) as conn:
+            assert qdbpd.query(conn, "SELECT 42 AS answer")["answer"].tolist() == [42]
+        assert not conn.is_open()
+
+    asyncio.run(run())
+
+
+@conftest.override_cluster_endpoints(transports=("rest-http",), security=("insecure",))
+def test_rest_sync_connection_two_threads(rest_connection):
+    # Each worker waits at the barrier after opening its response. The second
+    # arrival releases both workers to read their first batch. If the connection
+    # serializes the streams, the first worker times out waiting for the second.
+    both_open = threading.Barrier(2, timeout=10)
+
+    def query(value):
+        with rest_connection.stream_query(
+            "SELECT {} AS answer".format(value)
+        ) as stream:
+            both_open.wait()
+            return next(stream)["answer"].tolist()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(query, [41, 42])) == [[41], [42]]
+
+
+@conftest.override_cluster_endpoints(transports=("rest-http",), security=("insecure",))
+def test_async_rest_concurrent_queries(async_rest_connection):
+    async def run():
+        async with async_rest_connection as conn:
+            both_open = asyncio.Barrier(2)
+
+            async def query(value):
+                async with conn.stream_query_async(
+                    "SELECT {} AS answer".format(value)
+                ) as stream:
+                    # Keep each response open until the other query has one too.
+                    await asyncio.wait_for(both_open.wait(), timeout=10)
+                    return [batch["answer"].tolist() async for batch in stream]
+
+            assert await asyncio.gather(query(41), query(42)) == [[[41]], [[42]]]
+
+    asyncio.run(run())
+
+
+@conftest.override_cluster_endpoints(transports=("rest-http",), security=("insecure",))
+def test_async_rest_rejects_cross_loop_use(async_rest_connection):
+    async def foreign(conn):
+        with pytest.raises(RuntimeError, match="different event loop"):
+            await conn.__aenter__()
+        with pytest.raises(RuntimeError, match="different event loop"):
+            async with conn.stream_query_async("SELECT 1"):
+                pass
+        with pytest.raises(RuntimeError, match="different event loop"):
+            await conn.aclose()
+
+    async def owner():
+        async with async_rest_connection as conn:
+            await asyncio.to_thread(asyncio.run, foreign(conn))
+            assert conn.is_open()
+            assert (await qdbpd.query_async(conn, "SELECT 42 AS answer"))[
+                "answer"
+            ].tolist() == [42]
+        assert not conn.is_open()
+
+    asyncio.run(owner())
+
+
+@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
+def test_async_rest_lifecycle(async_rest_connection, cluster_settings):
+    conn = async_rest_connection
+
+    async def check_inactive(state):
+        assert not conn.is_open()
+        assert conn.uri() == cluster_settings["uri"]
+        with pytest.raises(quasardb.InvalidHandleError, match=state):
+            async with conn.stream_query_async("SELECT 1"):
+                pass
+
+    async def run():
+        await check_inactive("unopened")
+        async with conn as entered:
+            assert entered is conn and conn.is_open()
+            assert conn.uri() == cluster_settings["uri"]
+            assert not hasattr(conn, "stream_query")
+            with pytest.raises(quasardb.InvalidHandleError):
+                await conn.__aenter__()
+            async with conn.stream_query_async("SELECT 42 AS answer") as stream:
+                assert [batch["answer"].tolist() async for batch in stream] == [[42]]
+            await conn.aclose()
+        await check_inactive("not open")
+        with pytest.raises(quasardb.InvalidHandleError, match="only be entered once"):
+            await conn.__aenter__()
+
+    asyncio.run(run())
+
+
+@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
+def test_concurrent_async_queries_share_refresh(async_rest_connection):
+    """Ensure two rejected requests share one refresh on a live connection."""
+
+    async def run():
+        actions = []
+        both_sent = asyncio.Barrier(2)
+
+        async def record_request(request):
+            actions.append(request.url.path.rsplit("/", 1)[-1])
+            # Hold each request until both have captured the rejected token.
+            if request.headers.get("Authorization") == "Bearer invalid-access-token":
+                await both_sent.wait()
+
+        async with async_rest_connection as conn:
+            conn._client.event_hooks["request"].append(record_request)
+            assert await asyncio.gather(_answer_async(conn), _answer_async(conn)) == [
+                [42],
+                [42],
+            ]
+            assert actions == ["query", "query"]
+
+            actions.clear()
+            conn._tokens["access_token"] = "invalid-access-token"
+            assert await asyncio.gather(_answer_async(conn), _answer_async(conn)) == [
+                [42],
+                [42],
+            ]
+            assert actions == ["query", "query", "refresh", "query", "query"]
+
+    asyncio.run(asyncio.wait_for(run(), timeout=10))
 
 
 @pytest.fixture
@@ -226,6 +385,84 @@ def arrow_bytes():
     return sink.getvalue().to_pybytes()
 
 
+@pytest.mark.parametrize(
+    "query_mode",
+    [
+        "sync",
+        pytest.param(
+            "async",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 11),
+                reason="AsyncRestCluster requires Python 3.11",
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "refresh_status, recovery",
+    [(200, ["refresh"]), (401, ["refresh", "login"])],
+    ids=["refresh", "login"],
+)
+def test_overlapping_rejections_with_identical_tokens(
+    query_mode, rest_transport, arrow_bytes, refresh_status, recovery
+):
+    """Retry each query once even when the new pair has identical token text."""
+    actions = []
+    rejected = []
+    tokens = {"access_token": "same-access", "refresh_token": "same-refresh"}
+
+    def respond(request):
+        action = request.url.path.rsplit("/", 1)[-1]
+        actions.append(action)
+        if action == "login":
+            return httpx.Response(200, json=tokens)
+        if action == "refresh":
+            assert any(response.is_closed for response in rejected)
+            assert json.loads(request.content) == {"refresh_token": "same-refresh"}
+            return httpx.Response(refresh_status, json=tokens)
+        assert request.headers["Authorization"] == "Bearer same-access"
+        if actions.count("query") <= 2:
+            response = httpx.Response(401, stream=httpx.ByteStream(b""))
+            rejected.append(response)
+            return response
+        return httpx.Response(200, stream=httpx.ByteStream(arrow_bytes))
+
+    async def run():
+        both_sent = asyncio.Barrier(2)
+
+        async def handle_async(request):
+            response = respond(request)
+            if response in rejected:
+                await both_sent.wait()
+            return response
+
+        rest_transport(handle_async)
+        async with quasardb.AsyncRestCluster("http://localhost:8080") as conn:
+            assert await asyncio.gather(_answer_async(conn), _answer_async(conn)) == [
+                [42],
+                [42],
+            ]
+
+    if query_mode == "async":
+        asyncio.run(asyncio.wait_for(run(), timeout=10))
+    else:
+        both_sent = threading.Barrier(2, timeout=10)
+
+        def handle_sync(request):
+            response = respond(request)
+            if response in rejected:
+                both_sent.wait()
+            return response
+
+        rest_transport(handle_sync)
+        with quasardb.RestCluster("http://localhost:8080") as conn:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                assert list(pool.map(_answer, [conn, conn])) == [[42], [42]]
+
+    assert actions == ["login", "query", "query"] + recovery + ["query", "query"]
+    assert all(response.is_closed for response in rejected)
+
+
 @pytest.fixture
 def query_responses(rest_transport, arrow_bytes):
     """Serve the supplied first body and a complete result for every later query."""
@@ -251,10 +488,40 @@ def query_responses(rest_transport, arrow_bytes):
     return install
 
 
-@pytest.mark.skipif(
-    sys.version_info < (3, 11), reason="REST connections require Python 3.11"
+@pytest.mark.parametrize(
+    "cluster_settings", [{"uri": "http://localhost:8080"}], ids=["mock"]
 )
-def test_cancel_pending_arrow_read(query_responses):
+@pytest.mark.parametrize("entry", ["unread", "cluster", "numpy", "pandas"])
+def test_async_rest_early_exit_closes_response(
+    async_rest_connection, query_responses, arrow_bytes, entry
+):
+    responses = query_responses(httpx.ByteStream(arrow_bytes))
+    query = "SELECT 42 AS answer"
+
+    async def run():
+        async with async_rest_connection as conn:
+            if entry in ("unread", "cluster"):
+                async with conn.stream_query_async(query) as stream:
+                    if entry == "cluster":
+                        await anext(stream)
+            else:
+                adapter = qdbnp if entry == "numpy" else qdbpd
+                async with contextlib.aclosing(
+                    adapter.stream_query_async(conn, query)
+                ) as stream:
+                    async for batch in stream:
+                        break
+                    assert not responses[0].is_closed
+            assert responses[0].is_closed
+            assert await _answer_async(conn) == [42]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "cluster_settings", [{"uri": "http://localhost:8080"}], ids=["mock"]
+)
+def test_cancel_pending_arrow_read(async_rest_connection, query_responses):
     async def run():
         reading = asyncio.Event()
 
@@ -265,7 +532,7 @@ def test_cancel_pending_arrow_read(query_responses):
                 await asyncio.Event().wait()
 
         responses = query_responses(PendingBody())
-        async with quasardb.RestCluster("http://localhost:8080") as conn:
+        async with async_rest_connection as conn:
             task = asyncio.create_task(_answer_async(conn))
             await reading.wait()
             task.cancel()
@@ -275,3 +542,62 @@ def test_cancel_pending_arrow_read(query_responses):
             assert await _answer_async(conn) == [42]
 
     asyncio.run(asyncio.wait_for(run(), timeout=10))
+
+
+@pytest.mark.parametrize(
+    "query_mode",
+    [
+        "sync",
+        pytest.param(
+            "async",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 11),
+                reason="AsyncRestCluster requires Python 3.11",
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "error",
+    [httpx.ReadTimeout, httpx.RemoteProtocolError],
+    ids=["timeout", "midstream"],
+)
+def test_rest_stream_failure_is_terminal(
+    query_mode, query_responses, arrow_bytes, error
+):
+    class InterruptedBody(httpx.ByteStream):
+        def __iter__(self):
+            yield from super().__iter__()
+            raise error("interrupted read")
+
+        async def __aiter__(self):
+            for chunk in self:
+                yield chunk
+
+    # Omit the eight-byte Arrow end marker so the next read hits the HTTP error.
+    responses = query_responses(InterruptedBody(arrow_bytes[:-8]))
+    query = "SELECT 42 AS answer"
+
+    async def run():
+        async with quasardb.AsyncRestCluster("http://localhost:8080") as conn:
+            async with conn.stream_query_async(query) as stream:
+                assert (await anext(stream))["answer"].tolist() == [42]
+                with pytest.raises(error):
+                    await anext(stream)
+                with pytest.raises(StopAsyncIteration):
+                    await anext(stream)
+            assert responses[0].is_closed
+            assert await _answer_async(conn) == [42]
+
+    if query_mode == "async":
+        asyncio.run(run())
+    else:
+        with quasardb.RestCluster("http://localhost:8080") as conn:
+            with conn.stream_query(query) as stream:
+                assert next(stream)["answer"].tolist() == [42]
+                with pytest.raises(error):
+                    next(stream)
+                with pytest.raises(StopIteration):
+                    next(stream)
+            assert responses[0].is_closed
+            assert _answer(conn) == [42]

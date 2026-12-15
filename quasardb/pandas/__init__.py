@@ -92,7 +92,7 @@ TableLike = Union[str, Table]
 
 
 async def stream_query_async(
-    cluster: quasardb.RestCluster,
+    cluster: quasardb.AsyncRestCluster,
     query: str,
     *,
     index: Optional[Union[str, int]] = None,
@@ -110,8 +110,8 @@ async def stream_query_async(
     Parameters:
     -----------
 
-    cluster : quasardb.RestCluster
-      Only available on RestCluster connections.
+    cluster : quasardb.AsyncRestCluster
+      Enter with ``async with quasardb.AsyncRestCluster(uri) as conn``.
 
     query : str
       The query to execute.
@@ -135,8 +135,12 @@ async def stream_query_async(
     Examples:
     ---------
 
-    >>> async for df in qdbpd.stream_query_async(conn, "SELECT * FROM my_table"):
-    ...     process(df)
+    >>> from contextlib import aclosing
+    >>> async with quasardb.AsyncRestCluster(uri) as conn:
+    ...     stream = qdbpd.stream_query_async(conn, "SELECT * FROM my_table")
+    ...     async with aclosing(stream):
+    ...         async for df in stream:
+    ...             process(df)
     """
     name = "$index" if index is None else index
     stream = qdbnp.stream_query_async(
@@ -150,7 +154,7 @@ async def stream_query_async(
 
 
 async def query_async(
-    cluster: quasardb.RestCluster,
+    cluster: quasardb.AsyncRestCluster,
     query: str,
     index: Optional[Union[str, int]] = None,
 ) -> pd.DataFrame:
@@ -162,8 +166,8 @@ async def query_async(
 
     Parameters
     ----------
-    cluster : quasardb.RestCluster
-        Only available on RestCluster connections.
+    cluster : quasardb.AsyncRestCluster
+        Enter with ``async with quasardb.AsyncRestCluster(uri) as conn``.
 
     query : str
         The query to execute.
@@ -201,7 +205,7 @@ def query(
 
     Parameters
     ----------
-    cluster : quasardb.Cluster
+    cluster : quasardb.Cluster or quasardb.RestCluster
         Active connection to the QuasarDB cluster.
 
     query : str
@@ -277,7 +281,7 @@ def stream_query(
     Parameters:
     -----------
 
-    cluster : quasardb.Cluster
+    cluster : quasardb.Cluster or quasardb.RestCluster
       Active connection to the QuasarDB cluster.
 
     query : str
