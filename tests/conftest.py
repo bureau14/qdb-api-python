@@ -4,7 +4,6 @@ import os
 import json
 import random
 import string
-import sys
 import pytest
 import numpy as np
 import numpy.ma as ma
@@ -67,13 +66,7 @@ def override_cluster_endpoints(
             for mode in query_modes:
                 if mode == "async" and transport == "native":
                     continue
-                mark = pytest.mark.skipif(
-                    mode == "async" and sys.version_info < (3, 11),
-                    reason="AsyncRestCluster requires Python 3.11",
-                )
-                endpoints.append(
-                    pytest.param(endpoint, mode, id=f"{name}-{mode}", marks=mark)
-                )
+                endpoints.append(pytest.param(endpoint, mode, id=f"{name}-{mode}"))
 
     if query_modes is None:
         return pytest.mark.parametrize("endpoint", endpoints, indirect=True)
@@ -1132,6 +1125,4 @@ def rest_connection(cluster_settings):
 @pytest.fixture
 def async_rest_connection(cluster_settings):
     """Leave entry and closure to the test so both run on its event loop."""
-    if sys.version_info < (3, 11):
-        pytest.skip("AsyncRestCluster requires Python 3.11")
     return quasardb.AsyncRestCluster(**cluster_settings)

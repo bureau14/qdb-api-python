@@ -1,7 +1,6 @@
 """Exercise REST dispatch, authentication and streaming with live and controlled responses."""
 
 import asyncio
-import contextlib
 import json
 import subprocess
 import sys
@@ -256,7 +255,13 @@ def test_rest_sync_connection_two_threads(rest_connection):
         assert list(pool.map(query, [41, 42])) == [[41], [42]]
 
 
+requires_asyncio_barrier = pytest.mark.skipif(
+    not hasattr(asyncio, "Barrier"), reason="requires asyncio.Barrier"
+)
+
+
 @conftest.override_cluster_endpoints(transports=("rest-http",), security=("insecure",))
+@requires_asyncio_barrier
 def test_async_rest_concurrent_queries(async_rest_connection):
     async def run():
         async with async_rest_connection as conn:
@@ -328,6 +333,7 @@ def test_async_rest_lifecycle(async_rest_connection, cluster_settings):
 
 
 @conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
+@requires_asyncio_barrier
 def test_concurrent_async_queries_share_refresh(async_rest_connection):
     """Ensure two rejected requests share one refresh on a live connection."""
 
@@ -386,17 +392,7 @@ def arrow_bytes():
 
 
 @pytest.mark.parametrize(
-    "query_mode",
-    [
-        "sync",
-        pytest.param(
-            "async",
-            marks=pytest.mark.skipif(
-                sys.version_info < (3, 11),
-                reason="AsyncRestCluster requires Python 3.11",
-            ),
-        ),
-    ],
+    "query_mode", ["sync", pytest.param("async", marks=requires_asyncio_barrier)]
 )
 @pytest.mark.parametrize(
     "refresh_status, recovery",
@@ -503,15 +499,16 @@ def test_async_rest_early_exit_closes_response(
             if entry in ("unread", "cluster"):
                 async with conn.stream_query_async(query) as stream:
                     if entry == "cluster":
-                        await anext(stream)
+                        await stream.__anext__()
             else:
                 adapter = qdbnp if entry == "numpy" else qdbpd
-                async with contextlib.aclosing(
-                    adapter.stream_query_async(conn, query)
-                ) as stream:
+                stream = adapter.stream_query_async(conn, query)
+                try:
                     async for batch in stream:
                         break
                     assert not responses[0].is_closed
+                finally:
+                    await stream.aclose()
             assert responses[0].is_closed
             assert await _answer_async(conn) == [42]
 
@@ -544,19 +541,7 @@ def test_cancel_pending_arrow_read(async_rest_connection, query_responses):
     asyncio.run(asyncio.wait_for(run(), timeout=10))
 
 
-@pytest.mark.parametrize(
-    "query_mode",
-    [
-        "sync",
-        pytest.param(
-            "async",
-            marks=pytest.mark.skipif(
-                sys.version_info < (3, 11),
-                reason="AsyncRestCluster requires Python 3.11",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("query_mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "error",
     [httpx.ReadTimeout, httpx.RemoteProtocolError],
@@ -581,11 +566,11 @@ def test_rest_stream_failure_is_terminal(
     async def run():
         async with quasardb.AsyncRestCluster("http://localhost:8080") as conn:
             async with conn.stream_query_async(query) as stream:
-                assert (await anext(stream))["answer"].tolist() == [42]
+                assert (await stream.__anext__())["answer"].tolist() == [42]
                 with pytest.raises(error):
-                    await anext(stream)
+                    await stream.__anext__()
                 with pytest.raises(StopAsyncIteration):
-                    await anext(stream)
+                    await stream.__anext__()
             assert responses[0].is_closed
             assert await _answer_async(conn) == [42]
 

@@ -8,11 +8,10 @@ import json
 import logging
 import ssl
 import struct
-import sys
 import threading
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager
-from typing import Any, AsyncIterator, Dict, Iterator, Optional, Tuple
+from typing import Any, AsyncGenerator, AsyncIterator, Dict, Iterator, Optional, Tuple
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -379,12 +378,10 @@ class RestCluster(_RestConnection):
 
 
 class AsyncRestCluster(_RestConnection):
-    """Asynchronous connection to a QuasarDB cluster through the REST API on Python 3.11+."""
+    """Asynchronous connection to a QuasarDB cluster through the REST API."""
 
     def _initialize(self) -> None:
-        """Check Python compatibility and defer client creation until context entry."""
-        if sys.version_info < (3, 11):
-            raise RuntimeError("AsyncRestCluster requires Python 3.11 or newer")
+        """Defer client creation until context entry."""
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._open = False
 
@@ -486,8 +483,8 @@ class AsyncRestCluster(_RestConnection):
         Use ``async with`` to open the stream and ``async for`` to read batches.
         Exiting the block closes the HTTP response.
         Arrays from batches already yielded remain valid after the block exits.
-        An error or cancellation during a read ends the stream. A later
-        ``anext()`` raises ``StopAsyncIteration`` even if the result is incomplete.
+        An error or cancellation during a read ends the stream. The next
+        read raises ``StopAsyncIteration`` even if the result is incomplete.
         Open a new stream to run the query again.
 
         Parameters
@@ -521,8 +518,11 @@ class AsyncRestCluster(_RestConnection):
         async with self._request(**self._query_request(query, batch_size)) as response:
             if response.status_code != 200:
                 await self._raise_http_error(response, query=True)
-            async with contextlib.aclosing(_stream_batches_async(response)) as batches:
+            batches = _stream_batches_async(response)
+            try:
                 yield batches
+            finally:
+                await batches.aclose()
 
 
 _fixed_width_dtypes = {pa.int64(): np.dtype("int64"), pa.float64(): np.dtype("float64")}
@@ -761,7 +761,7 @@ def _stream_batches(response: httpx.Response) -> Iterator[Dict[str, MaskedArrayA
 
 async def _stream_batches_async(
     response: httpx.Response,
-) -> AsyncIterator[Dict[str, MaskedArrayAny]]:
+) -> AsyncGenerator[Dict[str, MaskedArrayAny], None]:
     with contextlib.closing(_ArrowDecoder()) as decoder:
         # Async shell. Yield batches as the response arrives. Awaiting the whole
         # body would keep the caller waiting for the last byte and buffer the
