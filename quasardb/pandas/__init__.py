@@ -32,7 +32,17 @@ import itertools
 import logging
 import warnings
 from datetime import timedelta
-from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional, Tuple, Union
+from typing import (
+    Any,
+    AsyncGenerator,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import quasardb
 import quasardb.numpy as qdbnp
@@ -89,6 +99,14 @@ _dtype_map: Dict[Any, quasardb.ColumnType] = {
 
 # Type hint for TableLike parameter
 TableLike = Union[str, Table]
+
+
+def _concat_frames(frames: Iterable[pd.DataFrame]) -> pd.DataFrame:
+    # Pandas 3 ignores copy and warns when it is supplied. Older versions
+    # can avoid a copy when the whole result fits in one batch.
+    if int(pd.__version__.split(".")[0]) < 3:
+        return pd.concat(frames, copy=False)  # type: ignore[call-overload]
+    return pd.concat(frames)
 
 
 async def stream_query_async(
@@ -179,7 +197,7 @@ async def query_async(
     stream = stream_query_async(cluster, query, index=index)
     frames = [frame async for frame in stream]
     if frames:
-        return pd.concat(frames, copy=False)
+        return _concat_frames(frames)
     return _empty_query_frame(index)
 
 
@@ -257,9 +275,7 @@ def query(
     # No ignore_index here: the streamed "$index" already continues across
     # batches (0..n-1), and plain concat preserves the index name, which
     # ignore_index would drop.
-    return pd.concat(  # type: ignore[call-overload]
-        itertools.chain([head], it), copy=False
-    )
+    return _concat_frames(itertools.chain([head], it))
 
 
 def stream_query(
@@ -438,7 +454,7 @@ def read_dataframe(
     # as stream_dataframe is a generator there is no easy way to check for this condition without evaluation
     # the most simple way is to catch the ValueError and return an empty DataFrame
     try:
-        return pd.concat(dfs, copy=False)  #  type: ignore[call-overload]
+        return _concat_frames(dfs)
     except ValueError as e:
         logger.error(
             "Error while concatenating dataframes. This can happen if result set is empty. Returning empty dataframe. Error: %s",
