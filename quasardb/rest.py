@@ -7,18 +7,19 @@ import io
 import json
 import logging
 import ssl
+import struct
 import sys
+from collections import deque
 from contextlib import asynccontextmanager, closing, contextmanager
 from typing import (
-    TYPE_CHECKING,
     Any,
-    AsyncGenerator,
     AsyncIterator,
     Coroutine,
     Dict,
     Generator,
     Iterator,
     Optional,
+    Tuple,
 )
 from urllib.parse import urlsplit
 
@@ -42,48 +43,7 @@ from .quasardb import (
 )
 from .typing import MaskedArrayAny
 
-if TYPE_CHECKING:
-    from typing_extensions import Buffer
-
 logger = logging.getLogger(__name__)
-
-
-class _ArrowInput(io.RawIOBase):
-    """Supply the sized reads that PyArrow's IPC stream reader requests.
-
-    HTTPX yields chunks of arbitrary size. This adapter saves unused bytes from
-    each chunk, and the standard library's io.BufferedReader combines short reads
-    until PyArrow has the number of bytes it requested.
-
-    If PyArrow exposes the C++ ipc::StreamDecoder, HTTPX chunks could be fed
-    directly to that decoder. See https://github.com/apache/arrow/issues/37390.
-    """
-
-    def __init__(self, chunks: Iterator[bytes]) -> None:
-        self._chunks = chunks
-        self._pending = memoryview(b"")
-
-    def readable(self) -> bool:
-        return True
-
-    def readinto(self, target: Buffer) -> int:
-        """Copy up to len(target) bytes from one chunk and return the count copied."""
-        view = memoryview(target).cast("B")
-        if not view:
-            return 0
-        while not self._pending:
-            chunk = next(self._chunks, None)
-            if chunk is None:
-                # A successful REST query ends with an explicit Arrow marker.
-                # PyArrow accepts plain EOF between batches, so returning zero
-                # here could silently deliver only part of a failed query.
-                raise EOFError("Missing REST Arrow end-of-stream marker")
-            self._pending = memoryview(chunk)
-        # Slicing a memoryview keeps the unread suffix without copying its bytes.
-        count = min(len(view), len(self._pending))
-        view[:count] = self._pending[:count]
-        self._pending = self._pending[count:]
-        return count
 
 
 def _credentials(
@@ -388,7 +348,7 @@ class RestCluster:
         if batch_size <= 0:
             raise InvalidArgumentError("REST batch_size must be positive")
         async with self._post_query(query, batch_size) as response:
-            async with contextlib.aclosing(_stream_batches(response)) as batches:
+            async with contextlib.aclosing(_stream_batches_async(response)) as batches:
                 yield batches
 
     @contextmanager
@@ -504,104 +464,194 @@ async def _anext_or_none(
     return await anext(batches, None)
 
 
-class _ResponseChunks:
-    """Supply a worker thread with chunks from an asynchronous HTTP response."""
+# Arrow IPC MessageHeader union tags from Message.fbs.
+_schema, _dictionary, _record_batch = 1, 2, 3
 
-    def __init__(self, response: httpx.Response, loop: asyncio.AbstractEventLoop):
-        self._loop = loop
-        self._chunks = response.aiter_raw()
-        self._closed = False
-        self._pending: Optional[asyncio.Task[Any]] = None
 
-    async def _read(self) -> Optional[bytes]:
-        # A worker can request a chunk just before cancellation. The loop checks
-        # for cancellation and registers this task before yielding, so cancel()
-        # either prevents the read or finds the task that needs interrupting.
-        if self._closed:
-            raise asyncio.CancelledError()
-        self._pending = asyncio.current_task()
+class _Inbox(io.RawIOBase):
+    """File-like object over complete, already-received byte segments."""
+
+    def __init__(self) -> None:
+        self.parts = deque()
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int) -> bytes:
+        parts = []
+        while size:
+            if not self.parts:
+                # Never report EOF: PyArrow treats EOF between messages as a clean end.
+                raise EOFError("Arrow reader asked for bytes that were not framed yet")
+            part = self.parts.popleft()
+            if len(part) > size:
+                self.parts.appendleft(part[size:])
+                part = part[:size]
+            parts.append(part)
+            size -= len(part)
+        return b"".join(parts)
+
+
+class _ArrowDecoder:
+    """Decode an Arrow IPC stream without a worker thread.
+
+    feed(chunk) accepts HTTP chunks of any size and yields the record batches
+    whose bytes are now complete. Framing comes from the Arrow IPC stream format:
+
+        <0xFFFFFFFF> <int32 metadata_len> <flatbuffer Message, padded> <body>
+
+    The body length lives in the flatbuffer Message table (field 3, bodyLength),
+    the message kind in field 1 (header_type). Both are read with struct, so no
+    flatbuffers dependency is needed.
+
+    PyArrow decodes. A persistent RecordBatchStreamReader pulls from an in-memory
+    inbox only when complete messages are ready, so its reads never block and
+    dictionary state (initial, delta, replacement) is handled by PyArrow itself.
+    """
+
+    def __init__(self) -> None:
+        self._inbox = _Inbox()
+        self._reader = None
+        self.done = False
+        self._pending = deque()
+        self._available = 0
+        self._metadata_size = None
+        self._kind = None
+        self._body_size = 0  # bytes required for the body stage
+
+    def close(self) -> None:
+        if self._reader is not None:
+            self._reader.close()
+        self._inbox.close()
+
+    def _take(self, size: int):
+        """Remove exactly size buffered bytes and stage their views without copying."""
+        parts = []
+        self._available -= size
+        while size:
+            part = self._pending.popleft()
+            if len(part) > size:
+                self._pending.appendleft(part[size:])
+                part = part[:size]
+            parts.append(part)  # hand over without copying
+            size -= len(part)
+        self._inbox.parts.extend(parts)
+        return parts
+
+    @staticmethod
+    def _message_header(metadata: bytes) -> Tuple[int, int]:
+        """Read header_type and bodyLength from a flatbuffer-encoded Message."""
+        # The root points at a FlatBuffer table. Its signed displacement points
+        # back to the vtable with offsets for version, header type, header and body length.
         try:
-            return await anext(self._chunks, None)
-        finally:
-            self._pending = None
-
-    def __iter__(self) -> Iterator[bytes]:
-        while True:
-            chunk = asyncio.run_coroutine_threadsafe(self._read(), self._loop).result()
-            if chunk is None:
-                return
-            yield chunk
-
-    def cancel(self) -> None:
-        """Stop current and future reads on the response's event loop."""
-        self._closed = True
-        if self._pending is not None:
-            self._pending.cancel()
-
-
-def _decode_arrow_batches(
-    response: httpx.Response, chunks: Iterator[bytes]
-) -> Generator[Dict[str, MaskedArrayAny], None, None]:
-    """Decode nonempty Arrow batches into NumPy masked arrays."""
-    with io.BufferedReader(_ArrowInput(chunks)) as source:
-        with pa.ipc.open_stream(source) as reader:
-            logger.debug("REST query stream opened")
-            for batch in reader:
-                if batch.num_rows:
-                    yield {
-                        name: _masked_array(column)
-                        for name, column in zip(batch.schema.names, batch.columns)
-                    }
-
-            # Arrow stops at its marker. Finish an explicitly framed HTTP body
-            # so HTTPX checks its terminator and can reuse the socket.
-            headers = response.headers
+            table = struct.unpack_from("<I", metadata)[0]
+            vtable = table - struct.unpack_from("<i", metadata, table)[0]
+            if table < 4 or vtable < 4:
+                raise ValueError
+            size, width = struct.unpack_from("<HH", metadata, vtable)
             if (
-                "content-length" in headers
-                or "chunked" in headers.get("transfer-encoding", "").lower()
+                size < 8
+                or vtable + size > len(metadata)
+                or table + width > len(metadata)
             ):
-                for _ in chunks:
-                    pass
+                raise ValueError
+            tag = struct.unpack_from("<H", metadata, vtable + 6)[0]
+            body = (
+                struct.unpack_from("<H", metadata, vtable + 10)[0] if size >= 12 else 0
+            )
+            if not 4 <= tag < width or (body and not 4 <= body <= width - 8):
+                raise ValueError
+            length = struct.unpack_from("<q", metadata, table + body)[0] if body else 0
+            if length < 0:
+                raise ValueError
+            return metadata[table + tag], length
+        except (ValueError, struct.error):
+            raise Error("Invalid REST Arrow message metadata") from None
 
-
-async def _stream_batches(
-    response: httpx.Response,
-) -> AsyncGenerator[Dict[str, MaskedArrayAny], None]:
-    """Yield each nonempty Arrow batch as NumPy masked arrays."""
-    # Yield batches as the response arrives. Awaiting the whole body would keep
-    # the caller waiting for the last byte and buffer the entire result in memory.
-    # PyArrow reads in a worker because a blocking read on the event loop would
-    # prevent HTTPX from delivering the chunk that PyArrow is waiting for.
-    #
-    # 1. Supply HTTP chunks on demand through the event loop.
-    # 2. Decode and convert one nonempty batch per caller request.
-    # 3. On cancellation, stop fetching HTTP chunks and wait for the worker
-    #    before closing the decoder. The query context then closes the response.
-
-    # 1. Supply HTTP chunks on demand.
-    loop = asyncio.get_running_loop()
-    chunks = _ResponseChunks(response, loop)
-    with closing(_decode_arrow_batches(response, iter(chunks))) as batches:
-        # 2. Decode and convert one batch per request.
-        while True:
-            # The default keeps StopIteration from crossing the asyncio Future.
-            worker = loop.run_in_executor(None, next, batches, None)
-            try:
-                # The future must track the worker until it releases the decoder.
-                batch = await asyncio.shield(worker)
-            except asyncio.CancelledError:
-                # 3. Stop HTTP reads before closing the decoder.
-                chunks.cancel()
-                while not worker.done():
-                    try:
-                        await asyncio.wait([worker])
-                    except asyncio.CancelledError:
-                        # Repeated cancellation can interrupt the wait while the
-                        # worker still owns the decoder.
-                        continue
-                if not worker.cancelled():
-                    worker.exception()  # Preserve the caller's cancellation.
-                raise
-            if batch is None:
+    def feed(self, chunk: bytes) -> Iterator[pa.RecordBatch]:
+        """Accept one chunk and yield the record batches it completed."""
+        # HTTP chunks can split any field or contain many batches.
+        # 1. Read the prefix. Require explicit EOS because PyArrow accepts
+        #    plain EOF between batches even when a query was interrupted.
+        # 2. Stage metadata and body in the inbox. Each _take moves a complete
+        #    field, so the next chunk resumes at the first incomplete field.
+        # 3. Open one reader on the schema. Advance it only at a complete
+        #    record batch or EOS so it can consume queued dictionaries.
+        if chunk:
+            self._pending.append(memoryview(chunk))
+            self._available += len(chunk)
+        while not self.done:
+            # 1. Prefix and EOS.
+            if self._metadata_size is None:
+                if self._available < 8:
+                    return
+                marker, size = struct.unpack("<ii", b"".join(self._take(8)))
+                if marker != -1 or size < 0:
+                    raise Error("Invalid REST Arrow message prefix")
+                if size == 0:
+                    if self._reader is None:
+                        raise Error("Missing REST Arrow schema")
+                    # PyArrow 12 exposes an iterable reader without __next__.
+                    if next(iter(self._reader), None) is not None:
+                        raise Error("Unexpected REST Arrow batch at end of stream")
+                    self.done = True
+                    return
+                self._metadata_size = size
+            # 2. Metadata and body.
+            if self._kind is None:
+                if self._available < self._metadata_size:
+                    return
+                metadata = b"".join(self._take(self._metadata_size))
+                self._kind, self._body_size = self._message_header(metadata)
+            if self._available < self._body_size:
                 return
-            yield batch
+            self._take(self._body_size)
+            # 3. Yield before decoding any later messages in the same chunk.
+            kind = self._kind
+            self._metadata_size = self._kind = None
+            if self._reader is None:
+                if kind != _schema:
+                    raise Error("Expected REST Arrow schema")
+                self._reader = pa.ipc.open_stream(self._inbox)
+            elif kind == _record_batch:
+                batch = self._reader.read_next_batch()
+                if batch.num_rows:
+                    yield batch
+            # Dictionary batches stay queued; the next record batch reads them.
+            elif kind != _dictionary:
+                raise Error("Unexpected REST Arrow message type {}".format(kind))
+
+
+def _batch_to_masked_arrays(batch: pa.RecordBatch) -> Dict[str, MaskedArrayAny]:
+    return {
+        name: _masked_array(column)
+        for name, column in zip(batch.schema.names, batch.columns)
+    }
+
+
+def _has_http_body_framing(response: httpx.Response) -> bool:
+    # Arrow stops at its marker. Finish an explicitly framed HTTP body
+    # so HTTPX checks its terminator and can reuse the socket.
+    headers = response.headers
+    return (
+        "content-length" in headers
+        or "chunked" in headers.get("transfer-encoding", "").lower()
+    )
+
+
+async def _stream_batches_async(
+    response: httpx.Response,
+) -> AsyncIterator[Dict[str, MaskedArrayAny]]:
+    with contextlib.closing(_ArrowDecoder()) as decoder:
+        # Async shell. Yield batches as the response arrives. Awaiting the whole
+        # body would keep the caller waiting for the last byte and buffer the
+        # entire result in memory.
+        async for chunk in response.aiter_raw():
+            if decoder.done:
+                continue
+            for batch in decoder.feed(chunk):
+                yield _batch_to_masked_arrays(batch)
+            if decoder.done and not _has_http_body_framing(response):
+                return
+        if not decoder.done:
+            raise Error("Missing REST Arrow end-of-stream marker")

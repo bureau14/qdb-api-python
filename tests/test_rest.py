@@ -1,6 +1,9 @@
-"""Real service tests for transport dispatch and REST authentication/lifecycle."""
+"""Exercise REST dispatch, authentication and streaming with live and controlled responses."""
 
+import asyncio
 import json
+import sys
+from functools import partial
 
 import httpx
 import numpy as np
@@ -27,6 +30,11 @@ def test_invalid_uri(constructor, uri):
 def _answer(conn):
     with conn.stream_query("SELECT 42 AS answer") as stream:
         return list(stream)[0]["answer"].tolist()
+
+
+async def _answer_async(conn):
+    async with conn.stream_query_async("SELECT 42 AS answer") as stream:
+        return [value async for batch in stream for value in batch["answer"].tolist()]
 
 
 @conftest.override_cluster_endpoints()
@@ -191,3 +199,79 @@ def test_rest_sentinels_are_values(rest_connection, query, kind):
             assert array[0] == -(2**63)
         else:
             assert np.isnan(array[0])
+
+
+@pytest.fixture
+def rest_transport(monkeypatch):
+    """Route both REST clients through the test's HTTPX request handler."""
+
+    def install(handler):
+        transport = httpx.MockTransport(handler)
+        for name in ("Client", "AsyncClient"):
+            monkeypatch.setattr(
+                httpx, name, partial(getattr(httpx, name), transport=transport)
+            )
+
+    return install
+
+
+@pytest.fixture
+def arrow_bytes():
+    import pyarrow as pa
+
+    sink = pa.BufferOutputStream()
+    batch = pa.record_batch([pa.array([42])], names=["answer"])
+    with pa.ipc.new_stream(sink, batch.schema) as writer:
+        writer.write_batch(batch)
+    return sink.getvalue().to_pybytes()
+
+
+@pytest.fixture
+def query_responses(rest_transport, arrow_bytes):
+    """Serve the supplied first body and a complete result for every later query."""
+
+    def install(first):
+        responses = []
+
+        def handle(request):
+            if request.url.path.endswith("/auth/login"):
+                return httpx.Response(
+                    200, json={"access_token": "a", "refresh_token": "r"}
+                )
+            body = httpx.ByteStream(arrow_bytes) if responses else first
+            response = httpx.Response(
+                200, stream=body, headers={"Transfer-Encoding": "chunked"}
+            )
+            responses.append(response)
+            return response
+
+        rest_transport(handle)
+        return responses
+
+    return install
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 11), reason="REST connections require Python 3.11"
+)
+def test_cancel_pending_arrow_read(query_responses):
+    async def run():
+        reading = asyncio.Event()
+
+        class PendingBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b""
+                reading.set()
+                await asyncio.Event().wait()
+
+        responses = query_responses(PendingBody())
+        async with quasardb.RestCluster("http://localhost:8080") as conn:
+            task = asyncio.create_task(_answer_async(conn))
+            await reading.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert responses[0].is_closed
+            assert await _answer_async(conn) == [42]
+
+    asyncio.run(asyncio.wait_for(run(), timeout=10))
