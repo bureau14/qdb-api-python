@@ -76,6 +76,26 @@ def override_cluster_endpoints(
 
 
 @pytest.fixture
+def rest_query(query_mode, cluster_settings):
+    """Open a REST query and optionally collect its batches before closing."""
+
+    def execute(query, *, collect=True, **kwargs):
+        if query_mode == "sync":
+            with quasardb.Cluster(**cluster_settings) as conn:
+                with conn.stream_query(query, **kwargs) as stream:
+                    return list(stream) if collect else None
+
+        async def run():
+            async with quasardb.AsyncRestCluster(**cluster_settings) as conn:
+                async with conn.stream_query_async(query, **kwargs) as stream:
+                    return [batch async for batch in stream] if collect else None
+
+        return asyncio.run(run())
+
+    return execute
+
+
+@pytest.fixture
 def adapter_query(query_mode, cluster_settings, qdbd_connection):
     def execute(adapter, query, *, stream=False, **kwargs):
         if query_mode == "sync":

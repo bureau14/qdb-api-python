@@ -1,5 +1,4 @@
 # pylint: disable=C0103,C0111,C0302,W0212
-import asyncio
 import math
 from contextlib import asynccontextmanager, contextmanager
 
@@ -116,9 +115,7 @@ def test_stream_query_batching_contract(
     indirect=["reader_batch_size"],
 )
 def test_rest_stream_query_batching_contract(
-    rest_connection,
-    cluster_settings,
-    query_mode,
+    rest_query,
     native_connection,
     table,
     intervals,
@@ -131,17 +128,7 @@ def test_rest_stream_query_batching_contract(
     column_name = qlib._column_name(table, "double")
     query = _select_column_query(table, column_name)
 
-    async def collect():
-        async with quasardb.AsyncRestCluster(**cluster_settings) as conn:
-            async with conn.stream_query_async(
-                query, batch_size=reader_batch_size
-            ) as stream:
-                return [batch async for batch in stream]
-
-    if query_mode == "async":
-        batches = asyncio.run(collect())
-    else:
-        batches = _stream_batches(rest_connection, query, reader_batch_size)
+    batches = rest_query(query, batch_size=reader_batch_size)
 
     assert all(0 < len(batch[column_name]) <= reader_batch_size for batch in batches)
     assert_ma_equal(

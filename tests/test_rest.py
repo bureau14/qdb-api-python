@@ -160,11 +160,13 @@ def test_malformed_credentials_file(tmp_path, contents):
         quasardb.RestCluster("http://127.0.0.1", user_security_file=str(credentials))
 
 
-@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
-def test_invalid_query(rest_connection):
+@conftest.override_cluster_endpoints(
+    transports=("rest-http", "rest-https"), query_modes=("sync", "async")
+)
+def test_invalid_query(rest_query):
+    # The server rejects invalid SQL before the caller reads the first batch.
     with pytest.raises(quasardb.InvalidQueryError, match="400"):
-        with rest_connection.stream_query("THIS IS NOT SQL"):
-            pass
+        rest_query("THIS IS NOT SQL", collect=False)
 
 
 @conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
@@ -188,7 +190,9 @@ def test_rest_sync_lifecycle(rest_connection, cluster_settings):
             pass
 
 
-@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
+@conftest.override_cluster_endpoints(
+    transports=("rest-http", "rest-https"), query_modes=("sync", "async")
+)
 @pytest.mark.parametrize(
     "query,kind",
     [
@@ -196,17 +200,16 @@ def test_rest_sync_lifecycle(rest_connection, cluster_settings):
         ("#sql SELECT CAST('nan' AS DOUBLE) AS value", "f"),
     ],
 )
-def test_rest_sentinels_are_values(rest_connection, query, kind):
+def test_rest_sentinels_are_values(rest_query, query, kind):
     # Native writes turn these values into nulls. DuckDB literals let us check
     # that the Python client preserves a valid NaN and minimum int64.
-    with rest_connection.stream_query(query) as stream:
-        array = next(stream)["value"]
-        assert array.dtype.kind == kind
-        assert not array.mask[0]
-        if kind == "i":
-            assert array[0] == -(2**63)
-        else:
-            assert np.isnan(array[0])
+    array = rest_query(query)[0]["value"]
+    assert array.dtype.kind == kind
+    assert not array.mask[0]
+    if kind == "i":
+        assert array[0] == -(2**63)
+    else:
+        assert np.isnan(array[0])
 
 
 def test_native_import_without_rest_dependencies():
