@@ -32,7 +32,17 @@ import itertools
 import logging
 import warnings
 from datetime import timedelta
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import (
+    Any,
+    AsyncGenerator,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import quasardb
 import quasardb.numpy as qdbnp
@@ -91,6 +101,113 @@ _dtype_map: Dict[Any, quasardb.ColumnType] = {
 TableLike = Union[str, Table]
 
 
+def _concat_frames(frames: Iterable[pd.DataFrame]) -> pd.DataFrame:
+    # Pandas 3 ignores copy and warns when it is supplied. Older versions
+    # can avoid a copy when the whole result fits in one batch.
+    if int(pd.__version__.split(".")[0]) < 3:
+        return pd.concat(frames, copy=False)  # type: ignore[call-overload]
+    return pd.concat(frames)
+
+
+async def stream_query_async(
+    cluster: quasardb.AsyncRestCluster,
+    query: str,
+    *,
+    index: Optional[Union[str, int]] = None,
+    batch_size: Optional[int] = 2**16,
+) -> AsyncGenerator[pd.DataFrame, None]:
+    """
+    Execute a query and stream the results as pandas DataFrames. Returns an
+    async generator yielding one DataFrame per batch. Useful when traversing a
+    large result set which does not fit into memory.
+
+    Empty results and DML statements yield zero batches (an empty
+    generator). Dtypes and the column set are stable across batches because
+    the schema is probed once when the stream is opened.
+
+    Parameters:
+    -----------
+
+    cluster : quasardb.AsyncRestCluster
+      Enter with ``async with quasardb.AsyncRestCluster(uri) as conn``.
+
+    query : str
+      The query to execute.
+
+    index : optional[str | int]
+      If a string (e.g. `$timestamp`), that column becomes the DataFrame
+      index, named after it; a masked/null value in it raises ValueError at
+      the offending batch. If an int, selects the index column by position
+      and the index is named after that argument.
+      If not provided, the index is a running 0..n-1 named "$index" that
+      continues across batches, so concatenating all batches reproduces
+      `query_async()`.
+
+    batch_size : optional[int]
+      The maximum number of rows per yielded DataFrame. If unset, uses 2^16
+      (65536) rows as batch size by default.
+      The REST server accepts integer batch sizes
+      from 2048 through 65536 rows, inclusive. Any DataFrame may contain fewer
+      rows than requested.
+
+    Examples:
+    ---------
+
+    >>> from contextlib import aclosing
+    >>> async with quasardb.AsyncRestCluster(uri) as conn:
+    ...     stream = qdbpd.stream_query_async(conn, "SELECT * FROM my_table")
+    ...     async with aclosing(stream):
+    ...         async for df in stream:
+    ...             process(df)
+    """
+    name = "$index" if index is None else index
+    stream = qdbnp.stream_query_async(
+        cluster, query, index=index, dict=True, batch_size=batch_size
+    )
+    try:
+        async for rows, columns in stream:
+            yield pd.DataFrame(columns, index=pd.Index(rows, copy=False, name=name))
+    finally:
+        await stream.aclose()
+
+
+async def query_async(
+    cluster: quasardb.AsyncRestCluster,
+    query: str,
+    index: Optional[Union[str, int]] = None,
+) -> pd.DataFrame:
+    """
+    Execute *query* and return the result as a pandas DataFrame.
+
+    Equivalent to concatenating all `stream_query_async()` batches; prefer
+    `stream_query_async()` when the result may not fit into memory.
+
+    Parameters
+    ----------
+    cluster : quasardb.AsyncRestCluster
+        Enter with ``async with quasardb.AsyncRestCluster(uri) as conn``.
+
+    query : str
+        The query to execute.
+
+    index : str | int | None, default None
+        Column to use as index.  When None a synthetic index is created and
+        named "$index".
+    """
+    stream = stream_query_async(cluster, query, index=index)
+    frames = [frame async for frame in stream]
+    if frames:
+        return _concat_frames(frames)
+    return _empty_query_frame(index)
+
+
+def _empty_query_frame(index: Optional[Union[str, int]]) -> pd.DataFrame:
+    name = "$index" if index is None else index
+    return pd.DataFrame(
+        {}, index=pd.Index(np.array([], dtype="datetime64[ns]"), name=name)
+    )
+
+
 def query(
     cluster: ClusterConnection,
     query: str,
@@ -106,7 +223,7 @@ def query(
 
     Parameters
     ----------
-    cluster : quasardb.Cluster
+    cluster : quasardb.Cluster or quasardb.RestCluster
         Active connection to the QuasarDB cluster.
 
     query : str
@@ -153,18 +270,12 @@ def query(
         # carries no schema, so column names are unavailable. Reproduce the
         # legacy empty shape: an empty frame with a named datetime64[ns]
         # index.
-        index_name = "$index" if index is None else index
-        return pd.DataFrame(
-            {},
-            index=pd.Index(np.array([], dtype="datetime64[ns]"), name=index_name),
-        )
+        return _empty_query_frame(index)
 
     # No ignore_index here: the streamed "$index" already continues across
     # batches (0..n-1), and plain concat preserves the index name, which
     # ignore_index would drop.
-    return pd.concat(  # type: ignore[call-overload]
-        itertools.chain([head], it), copy=False
-    )
+    return _concat_frames(itertools.chain([head], it))
 
 
 def stream_query(
@@ -186,7 +297,7 @@ def stream_query(
     Parameters:
     -----------
 
-    cluster : quasardb.Cluster
+    cluster : quasardb.Cluster or quasardb.RestCluster
       Active connection to the QuasarDB cluster.
 
     query : str
@@ -343,7 +454,7 @@ def read_dataframe(
     # as stream_dataframe is a generator there is no easy way to check for this condition without evaluation
     # the most simple way is to catch the ValueError and return an empty DataFrame
     try:
-        return pd.concat(dfs, copy=False)  #  type: ignore[call-overload]
+        return _concat_frames(dfs)
     except ValueError as e:
         logger.error(
             "Error while concatenating dataframes. This can happen if result set is empty. Returning empty dataframe. Error: %s",

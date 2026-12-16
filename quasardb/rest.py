@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import datetime
 import io
 import json
 import logging
 import ssl
-from contextlib import contextmanager
-from typing import TYPE_CHECKING, Dict, Iterator, Optional
+import struct
+import threading
+from collections import deque
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any, AsyncGenerator, AsyncIterator, Dict, Iterator, Optional, Tuple
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -29,48 +34,9 @@ from .quasardb import (
 )
 from .typing import MaskedArrayAny
 
-if TYPE_CHECKING:
-    from typing_extensions import Buffer
-
 logger = logging.getLogger(__name__)
 
-
-class _ArrowInput(io.RawIOBase):
-    """Supply the sized reads that PyArrow's IPC stream reader requests.
-
-    HTTPX yields chunks of arbitrary size. This adapter saves unused bytes from
-    each chunk, and the standard library's io.BufferedReader combines short reads
-    until PyArrow has the number of bytes it requested.
-
-    If PyArrow exposes the C++ ipc::StreamDecoder, HTTPX chunks could be fed
-    directly to that decoder. See https://github.com/apache/arrow/issues/37390.
-    """
-
-    def __init__(self, chunks: Iterator[bytes]) -> None:
-        self._chunks = chunks
-        self._pending = memoryview(b"")
-
-    def readable(self) -> bool:
-        return True
-
-    def readinto(self, target: Buffer) -> int:
-        """Copy up to len(target) bytes from one chunk and return the count copied."""
-        view = memoryview(target).cast("B")
-        if not view:
-            return 0
-        while not self._pending:
-            chunk = next(self._chunks, None)
-            if chunk is None:
-                # A successful REST query ends with an explicit Arrow marker.
-                # PyArrow accepts plain EOF between batches, so returning zero
-                # here could silently deliver only part of a failed query.
-                raise EOFError("Missing REST Arrow end-of-stream marker")
-            self._pending = memoryview(chunk)
-        # Slicing a memoryview keeps the unread suffix without copying its bytes.
-        count = min(len(view), len(self._pending))
-        view[:count] = self._pending[:count]
-        self._pending = self._pending[count:]
-        return count
+_arrow_stream = "application/vnd.apache.arrow.stream"
 
 
 def _credentials(
@@ -128,7 +94,28 @@ def _rest_base_url(uri: str, enable_encryption: bool) -> str:
     return endpoint._replace(path=endpoint.path.rstrip("/") + "/api/v2/").geturl()
 
 
-class RestCluster:
+def _parse_tokens(response: httpx.Response) -> Dict[str, str]:
+    """Validate the authentication response and return a fresh token pair."""
+    if response.status_code != 200:
+        raise _http_error(response.status_code, response.content, query=False)
+    try:
+        tokens = response.json()
+        access, renewal = tokens["access_token"], tokens["refresh_token"]
+    except (ValueError, TypeError, KeyError):
+        # Decoder exceptions may retain a response body containing tokens.
+        access = renewal = None
+    if not (
+        isinstance(access, str) and access and isinstance(renewal, str) and renewal
+    ):
+        raise Error("Unable to read REST authentication response")
+    return {"access_token": access, "refresh_token": renewal}
+
+
+class _RestConnection:
+    """Share HTTP client settings, authentication and request construction
+    between the synchronous and asynchronous REST clients.
+    """
+
     def __init__(
         self,
         uri: str,
@@ -153,7 +140,7 @@ class RestCluster:
             user_name, user_private_key, user_security_file
         )
         self._uri = uri
-        self._client = httpx.Client(
+        self._client_options = dict(
             base_url=base_url,
             timeout=seconds,
             verify=(
@@ -163,8 +150,107 @@ class RestCluster:
             ),
             headers={"Accept-Encoding": "identity"},
         )
-        self._access_token = ""
-        self._refresh_token = ""
+        self._tokens: Dict[str, str] = {}
+        self._initialize()
+
+    def _initialize(self) -> None:
+        """Set up the client according to the connection lifecycle."""
+        raise NotImplementedError
+
+    def uri(self) -> str:
+        """Return the configured URI throughout the connection lifetime."""
+        return self._uri
+
+    def _auth_request(
+        self, rejected: Optional[Dict[str, str]] = None
+    ) -> Tuple[Optional[str], Optional[Dict[str, str]]]:
+        """Select login, refresh, or no request if another caller already refreshed."""
+        if rejected is None:
+            return "auth/login", self._credentials
+
+        # Two requests can send the same token before either takes the lock.
+        # If another caller already replaced the rejected pair, retry with
+        # the current tokens instead of refreshing a second time.
+        if rejected is not self._tokens:
+            return None, None
+        return "auth/refresh", {"refresh_token": rejected["refresh_token"]}
+
+    def _accept_auth_response(
+        self, endpoint: str, response: httpx.Response
+    ) -> Tuple[Optional[str], Optional[Dict[str, str]]]:
+        """Request login after a rejected refresh or install the new token pair."""
+        if endpoint == "auth/refresh" and response.status_code == 401:
+            return self._auth_request()
+
+        self._tokens = _parse_tokens(response)
+        return None, None
+
+    def _require_open(self) -> None:
+        """Check that the caller can send requests on this connection."""
+        raise NotImplementedError
+
+    def _query_request(self, query: str, batch_size: int) -> Dict[str, Any]:
+        """Build a REST query request for an Arrow stream."""
+        # Report a closed or foreign connection before validating or encoding SQL.
+        self._require_open()
+        _validate_batch_size(batch_size)
+        return {
+            "method": "POST",
+            "url": "query",
+            "params": {"batch_size": batch_size},
+            "content": query.encode("utf-8"),
+            "headers": {"Content-Type": "text/plain", "Accept": _arrow_stream},
+        }
+
+    def _authorize_request(self, request: Dict[str, Any]) -> Dict[str, str]:
+        """Set the bearer header and return the token pair this attempt can reject."""
+        tokens = self._tokens
+        request["headers"]["Authorization"] = "Bearer " + tokens["access_token"]
+        return tokens
+
+
+def _can_retry_request(response: httpx.Response, *, attempt: int) -> bool:
+    # An interrupted request may already have taken effect. Only a 401 is replayed.
+    return response.status_code == 401 and attempt == 0
+
+
+def _error_detail(body: bytes) -> Optional[str]:
+    """Extract the server's detail when the error body is a JSON object."""
+    try:
+        problem = json.loads(body) if body else None
+    except ValueError:
+        return None
+    detail = problem.get("detail") if isinstance(problem, dict) else None
+    return detail if isinstance(detail, str) else None
+
+
+def _http_error(status: int, body: bytes, *, query: bool) -> Error:
+    """Map the HTTP status to an API exception with any server-provided detail."""
+    message = "REST HTTP {}".format(status)
+    detail = _error_detail(body)
+    if detail:
+        message += ": " + detail
+    if status == 503:
+        return TryAgainError(message)
+    if query and status == 400:
+        return InvalidQueryError(message)
+    return Error(message)
+
+
+def _validate_batch_size(batch_size: int) -> None:
+    if not isinstance(batch_size, int):
+        raise TypeError("batch_size must be an integer")
+    if batch_size <= 0:
+        raise InvalidArgumentError("REST batch_size must be positive")
+
+
+class RestCluster(_RestConnection):
+    """Synchronous connection to a QuasarDB cluster through the REST API."""
+
+    def _initialize(self) -> None:
+        """Open the blocking client and close it if authentication fails."""
+        self._auth_lock = threading.Lock()
+        self._client = httpx.Client(**self._client_options)
         try:
             self._authenticate()
         except BaseException:
@@ -176,84 +262,45 @@ class RestCluster:
             self._client.base_url.scheme == "https",
         )
 
-    @staticmethod
-    def _raise_http_error(response: httpx.Response, *, query: bool = False) -> None:
-        """Raise the API exception with the server's error detail, if available."""
-        status = response.status_code
-        message = "REST HTTP {}".format(status)
-        try:
-            problem = json.loads(response.read())
-        except (OSError, httpx.HTTPError, ValueError):
-            problem = None
-        detail = problem.get("detail") if isinstance(problem, dict) else None
-        if isinstance(detail, str) and detail:
-            message += ": " + detail
-        if status == 503:
-            raise TryAgainError(message)
-        if query and status == 400:
-            raise InvalidQueryError(message)
-        raise Error(message)
+    def _require_open(self) -> None:
+        """Raise InvalidHandleError if the blocking client has closed."""
+        if not self.is_open():
+            raise InvalidHandleError("REST connection is closed")
 
-    def _authenticate(self, *, refresh: bool = False) -> None:
-        """Log in, or refresh when refresh=True. A 401 from refresh falls back to login."""
-        if refresh:
-            response = self._client.post(
-                "auth/refresh", json={"refresh_token": self._refresh_token}
-            )
-            if response.status_code == 401:
-                response = self._client.post("auth/login", json=self._credentials)
-        else:
-            response = self._client.post("auth/login", json=self._credentials)
-        if response.status_code != 200:
-            self._raise_http_error(response)
-
-        try:
-            tokens = response.json()
-            access, renewal = tokens["access_token"], tokens["refresh_token"]
-        except (ValueError, TypeError, KeyError):
-            # Decoder exceptions may retain a response body containing tokens.
-            access = renewal = None
-        if not (
-            isinstance(access, str) and access and isinstance(renewal, str) and renewal
-        ):
-            raise Error("Unable to read REST authentication response")
-        self._access_token, self._refresh_token = access, renewal
+    def _authenticate(self, rejected: Optional[Dict[str, str]] = None) -> None:
+        """Log in or refresh the rejected token pair if it is still current."""
+        endpoint, payload = self._auth_request(rejected)
+        while endpoint is not None:
+            response = self._client.post(endpoint, json=payload)
+            endpoint, payload = self._accept_auth_response(endpoint, response)
 
     @contextmanager
-    def _post_query(self, query: str, batch_size: int) -> Iterator[httpx.Response]:
-        """Close the first unauthorized response before refreshing and retrying once."""
-        body = query.encode("utf-8")
+    def _request(self, request: Dict[str, Any]) -> Iterator[httpx.Response]:
+        """Yield the final open response for the caller to check and consume.
+
+        Close the first 401 before refreshing. Each attempt sets its own
+        authorization header. Exit closes the response on every path.
+        """
         for attempt in range(2):
-            headers = {
-                "Content-Type": "text/plain",
-                "Accept": "application/vnd.apache.arrow.stream",
-                "Authorization": "Bearer " + self._access_token,
-            }
-            with self._client.stream(
-                "POST",
-                "query",
-                params={"batch_size": batch_size},
-                content=body,
-                headers=headers,
-            ) as response:
-                if response.status_code == 200:
+            tokens = self._authorize_request(request)
+            with self._client.stream(**request) as response:
+                if not _can_retry_request(response, attempt=attempt):
                     yield response
                     return
-                if response.status_code != 401 or attempt:
-                    self._raise_http_error(response, query=True)
-            # An interrupted query may already have taken effect. Only a 401 is replayed.
-            self._authenticate(refresh=True)
+            with self._auth_lock:
+                self._authenticate(rejected=tokens)
 
     def close(self) -> None:
+        """Clear credentials and close the HTTP client. Repeated calls have no effect."""
         if self._client.is_closed:
             return
         self._credentials.clear()
-        self._access_token = ""
-        self._refresh_token = ""
+        self._tokens = {}
         self._client.close()
         logger.debug("REST connection closed")
 
     def __enter__(self) -> RestCluster:
+        self._require_open()
         return self
 
     def __exit__(self, exc_type: object, exc_value: object, exc_tb: object) -> None:
@@ -261,9 +308,6 @@ class RestCluster:
 
     def is_open(self) -> bool:
         return not self._client.is_closed
-
-    def uri(self) -> str:
-        return self._uri
 
     @contextmanager
     def stream_query(
@@ -282,8 +326,8 @@ class RestCluster:
         batch_size : int, optional
             Maximum number of rows per batch. Defaults to 2048. The REST server
             accepts integers from 2048 through 65536, inclusive. Any batch may
-            contain fewer rows than requested. With batch_size=0
-            raises InvalidArgumentError before sending the query
+            contain fewer rows than requested. A nonpositive batch size raises
+            InvalidArgumentError before sending the query.
 
         Returns
         -------
@@ -303,18 +347,154 @@ class RestCluster:
         ...     for batch in batches:
         ...         process(batch["price"])
         """
+        with self._request(self._query_request(query, batch_size)) as response:
+            if response.status_code != 200:
+                try:
+                    body = response.read()
+                except (OSError, httpx.HTTPError):
+                    # An interrupted error body must preserve the HTTP status.
+                    body = b""
+                raise _http_error(response.status_code, body, query=True)
+            with contextlib.closing(_stream_batches(response)) as batches:
+                yield batches
+
+
+class AsyncRestCluster(_RestConnection):
+    """Asynchronous connection to a QuasarDB cluster through the REST API."""
+
+    def _initialize(self) -> None:
+        """Defer client creation until context entry."""
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._open = False
+
+    def _require_owner(self) -> None:
+        """Reject use before entry or from a different event loop."""
+        if self._loop is None:
+            raise InvalidHandleError("REST connection is unopened")
+        if asyncio.get_running_loop() is not self._loop:
+            raise RuntimeError("AsyncRestCluster belongs to a different event loop")
+
+    async def __aenter__(self) -> AsyncRestCluster:
+        """Bind the client to the current loop and authenticate once on entry."""
+        if self._loop is not None:
+            self._require_owner()
+            raise InvalidHandleError("AsyncRestCluster can only be entered once")
+        self._loop = asyncio.get_running_loop()
+        try:
+            self._auth_lock = asyncio.Lock()
+            self._client = httpx.AsyncClient(**self._client_options)
+            await self._authenticate()
+        except BaseException:
+            await self._close()
+            raise
+        self._open = True
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        """Close the client on its owning loop even if the context body raises."""
+        await self.aclose()
+
+    def is_open(self) -> bool:
+        """Return true after successful entry until closure begins."""
+        return self._open
+
+    async def aclose(self) -> None:
+        """Close the client on its owning loop. During login or after close this has no effect."""
+        self._require_owner()
+        if self._open:
+            await self._close()
+
+    async def _close(self) -> None:
+        """Clear credentials and release the client, including after a failed login."""
+        self._open = False
+        self._credentials.clear()
+        self._tokens = {}
+        if hasattr(self, "_client"):
+            await self._client.aclose()
+
+    def _require_open(self) -> None:
+        """Require an open connection on the loop that entered the context."""
+        self._require_owner()
         if not self.is_open():
-            raise InvalidHandleError("REST connection is closed")
-        if not isinstance(batch_size, int):
-            raise TypeError("batch_size must be an integer")
-        if batch_size <= 0:
-            raise InvalidArgumentError("REST batch_size must be positive")
-        with self._post_query(query, batch_size) as response:
-            chunks = response.iter_raw()
-            source = io.BufferedReader(_ArrowInput(chunks))
-            with source, pa.ipc.open_stream(source) as reader:
-                logger.debug("REST query stream opened")
-                yield _stream_batches(reader, response, chunks)
+            raise InvalidHandleError("REST connection is not open")
+
+    async def _authenticate(self, rejected: Optional[Dict[str, str]] = None) -> None:
+        """Log in or refresh the rejected token pair if it is still current."""
+        endpoint, payload = self._auth_request(rejected)
+        while endpoint is not None:
+            response = await self._client.post(endpoint, json=payload)
+            endpoint, payload = self._accept_auth_response(endpoint, response)
+
+    @asynccontextmanager
+    async def _request(self, request: Dict[str, Any]) -> AsyncIterator[httpx.Response]:
+        """Yield the final open response for the caller to check and consume.
+
+        Close the first 401 before refreshing. Each attempt sets its own
+        authorization header. Exit closes the response on every path.
+        """
+        for attempt in range(2):
+            tokens = self._authorize_request(request)
+            async with self._client.stream(**request) as response:
+                if not _can_retry_request(response, attempt=attempt):
+                    yield response
+                    return
+            async with self._auth_lock:
+                await self._authenticate(rejected=tokens)
+
+    @asynccontextmanager
+    async def stream_query_async(
+        self, query: str, *, batch_size: int = 2048
+    ) -> AsyncIterator[AsyncIterator[Dict[str, MaskedArrayAny]]]:
+        """Stream REST query results as batches of NumPy masked arrays.
+
+        Use ``async with`` to open the stream and ``async for`` to read batches.
+        Exiting the block closes the HTTP response.
+        Arrays from batches already yielded remain valid after the block exits.
+        An error or cancellation during a read ends the stream. The next
+        read raises ``StopAsyncIteration`` even if the result is incomplete.
+        Open a new stream to run the query again.
+
+        Parameters
+        ----------
+        query : str
+            The query to execute.
+        batch_size : int, optional
+            Maximum number of rows per batch. Defaults to 2048. The REST server
+            accepts integers from 2048 through 65536, inclusive. Any batch may
+            contain fewer rows than requested. A nonpositive batch size raises
+            InvalidArgumentError before sending the query.
+
+        Returns
+        -------
+        async context manager
+            On entry, yields an async iterator over nonempty batches. Each
+            batch maps column names to NumPy masked arrays. An empty result
+            yields no batches.
+
+            The mask comes from Arrow's validity bitmap. Valid NaN and INT64_MIN
+            values remain unmasked, and typed all-null columns retain their
+            Arrow-derived NumPy dtype. The native reader masks these sentinel
+            values and uses float64 for entirely null result columns.
+
+        Examples
+        --------
+        >>> async with conn.stream_query_async("SELECT price FROM trades", batch_size=4096) as batches:
+        ...     async for batch in batches:
+        ...         process(batch["price"])
+        """
+        async with self._request(self._query_request(query, batch_size)) as response:
+            if response.status_code != 200:
+                try:
+                    body = await response.aread()
+                except (OSError, httpx.HTTPError):
+                    # An interrupted error body must preserve the HTTP status.
+                    body = b""
+                raise _http_error(response.status_code, body, query=True)
+            batches = _stream_batches_async(response)
+            try:
+                yield batches
+            finally:
+                await batches.aclose()
 
 
 _fixed_width_dtypes = {pa.int64(): np.dtype("int64"), pa.float64(): np.dtype("float64")}
@@ -362,23 +542,208 @@ def _masked_array(array: pa.Array) -> MaskedArrayAny:
     return np.ma.array(data, mask=mask, copy=False)
 
 
-def _stream_batches(
-    reader: pa.RecordBatchReader,
-    response: httpx.Response,
-    chunks: Iterator[bytes],
-) -> Iterator[Dict[str, MaskedArrayAny]]:
-    for batch in reader:
-        if batch.num_rows:
-            yield {
-                name: _masked_array(column)
-                for name, column in zip(batch.schema.names, batch.columns)
-            }
+# Arrow IPC MessageHeader union tags from Message.fbs.
+_schema, _dictionary, _record_batch = 1, 2, 3
+
+
+class _Inbox(io.RawIOBase):
+    """File-like object over complete, already-received byte segments."""
+
+    def __init__(self) -> None:
+        self.parts = deque()
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int) -> bytes:
+        parts = []
+        while size:
+            if not self.parts:
+                # Never report EOF: PyArrow treats EOF between messages as a clean end.
+                raise EOFError("Arrow reader asked for bytes that were not framed yet")
+            part = self.parts.popleft()
+            if len(part) > size:
+                self.parts.appendleft(part[size:])
+                part = part[:size]
+            parts.append(part)
+            size -= len(part)
+        return b"".join(parts)
+
+
+class _ArrowDecoder:
+    """Decode an Arrow IPC stream without a worker thread.
+
+    feed(chunk) accepts HTTP chunks of any size and yields the record batches
+    whose bytes are now complete. Framing comes from the Arrow IPC stream format:
+
+        <0xFFFFFFFF> <int32 metadata_len> <flatbuffer Message, padded> <body>
+
+    The body length lives in the flatbuffer Message table (field 3, bodyLength),
+    the message kind in field 1 (header_type). Both are read with struct, so no
+    flatbuffers dependency is needed.
+
+    PyArrow decodes. A persistent RecordBatchStreamReader pulls from an in-memory
+    inbox only when complete messages are ready, so its reads never block and
+    dictionary state (initial, delta, replacement) is handled by PyArrow itself.
+    """
+
+    def __init__(self) -> None:
+        self._inbox = _Inbox()
+        self._reader = None
+        self.done = False
+        self._pending = deque()
+        self._available = 0
+        self._metadata_size = None
+        self._kind = None
+        self._body_size = 0  # bytes required for the body stage
+
+    def close(self) -> None:
+        if self._reader is not None:
+            self._reader.close()
+        self._inbox.close()
+
+    def _take(self, size: int):
+        """Remove exactly size buffered bytes and stage their views without copying."""
+        parts = []
+        self._available -= size
+        while size:
+            part = self._pending.popleft()
+            if len(part) > size:
+                self._pending.appendleft(part[size:])
+                part = part[:size]
+            parts.append(part)  # hand over without copying
+            size -= len(part)
+        self._inbox.parts.extend(parts)
+        return parts
+
+    @staticmethod
+    def _message_header(metadata: bytes) -> Tuple[int, int]:
+        """Read header_type and bodyLength from a flatbuffer-encoded Message."""
+        # The root points at a FlatBuffer table. Its signed displacement points
+        # back to the vtable with offsets for version, header type, header and body length.
+        try:
+            table = struct.unpack_from("<I", metadata)[0]
+            vtable = table - struct.unpack_from("<i", metadata, table)[0]
+            if table < 4 or vtable < 4:
+                raise ValueError
+            size, width = struct.unpack_from("<HH", metadata, vtable)
+            if (
+                size < 8
+                or vtable + size > len(metadata)
+                or table + width > len(metadata)
+            ):
+                raise ValueError
+            tag = struct.unpack_from("<H", metadata, vtable + 6)[0]
+            body = (
+                struct.unpack_from("<H", metadata, vtable + 10)[0] if size >= 12 else 0
+            )
+            if not 4 <= tag < width or (body and not 4 <= body <= width - 8):
+                raise ValueError
+            length = struct.unpack_from("<q", metadata, table + body)[0] if body else 0
+            if length < 0:
+                raise ValueError
+            return metadata[table + tag], length
+        except (ValueError, struct.error):
+            raise Error("Invalid REST Arrow message metadata") from None
+
+    def feed(self, chunk: bytes) -> Iterator[pa.RecordBatch]:
+        """Accept one chunk and yield the record batches it completed."""
+        # HTTP chunks can split any field or contain many batches.
+        # 1. Read the prefix. Require explicit EOS because PyArrow accepts
+        #    plain EOF between batches even when a query was interrupted.
+        # 2. Stage metadata and body in the inbox. Each _take moves a complete
+        #    field, so the next chunk resumes at the first incomplete field.
+        # 3. Open one reader on the schema. Advance it only at a complete
+        #    record batch or EOS so it can consume queued dictionaries.
+        if chunk:
+            self._pending.append(memoryview(chunk))
+            self._available += len(chunk)
+        while not self.done:
+            # 1. Prefix and EOS.
+            if self._metadata_size is None:
+                if self._available < 8:
+                    return
+                marker, size = struct.unpack("<ii", b"".join(self._take(8)))
+                if marker != -1 or size < 0:
+                    raise Error("Invalid REST Arrow message prefix")
+                if size == 0:
+                    if self._reader is None:
+                        raise Error("Missing REST Arrow schema")
+                    # PyArrow 12 exposes an iterable reader without __next__.
+                    if next(iter(self._reader), None) is not None:
+                        raise Error("Unexpected REST Arrow batch at end of stream")
+                    self.done = True
+                    return
+                self._metadata_size = size
+            # 2. Metadata and body.
+            if self._kind is None:
+                if self._available < self._metadata_size:
+                    return
+                metadata = b"".join(self._take(self._metadata_size))
+                self._kind, self._body_size = self._message_header(metadata)
+            if self._available < self._body_size:
+                return
+            self._take(self._body_size)
+            # 3. Yield before decoding any later messages in the same chunk.
+            kind = self._kind
+            self._metadata_size = self._kind = None
+            if self._reader is None:
+                if kind != _schema:
+                    raise Error("Expected REST Arrow schema")
+                self._reader = pa.ipc.open_stream(self._inbox)
+            elif kind == _record_batch:
+                batch = self._reader.read_next_batch()
+                if batch.num_rows:
+                    yield batch
+            # Dictionary batches stay queued; the next record batch reads them.
+            elif kind != _dictionary:
+                raise Error("Unexpected REST Arrow message type {}".format(kind))
+
+
+def _batch_to_masked_arrays(batch: pa.RecordBatch) -> Dict[str, MaskedArrayAny]:
+    return {
+        name: _masked_array(column)
+        for name, column in zip(batch.schema.names, batch.columns)
+    }
+
+
+def _has_http_body_framing(response: httpx.Response) -> bool:
     # Arrow stops at its marker. Finish an explicitly framed HTTP body
     # so HTTPX checks its terminator and can reuse the socket.
     headers = response.headers
-    if (
+    return (
         "content-length" in headers
         or "chunked" in headers.get("transfer-encoding", "").lower()
-    ):
-        for _ in chunks:
-            pass
+    )
+
+
+def _stream_batches(response: httpx.Response) -> Iterator[Dict[str, MaskedArrayAny]]:
+    with contextlib.closing(_ArrowDecoder()) as decoder:
+        # Sync shell, same decoder.
+        for chunk in response.iter_raw():
+            if decoder.done:
+                continue
+            for batch in decoder.feed(chunk):
+                yield _batch_to_masked_arrays(batch)
+            if decoder.done and not _has_http_body_framing(response):
+                return
+        if not decoder.done:
+            raise Error("Missing REST Arrow end-of-stream marker")
+
+
+async def _stream_batches_async(
+    response: httpx.Response,
+) -> AsyncGenerator[Dict[str, MaskedArrayAny], None]:
+    with contextlib.closing(_ArrowDecoder()) as decoder:
+        # Async shell. Yield batches as the response arrives. Awaiting the whole
+        # body would keep the caller waiting for the last byte and buffer the
+        # entire result in memory.
+        async for chunk in response.aiter_raw():
+            if decoder.done:
+                continue
+            for batch in decoder.feed(chunk):
+                yield _batch_to_masked_arrays(batch)
+            if decoder.done and not _has_http_body_framing(response):
+                return
+        if not decoder.done:
+            raise Error("Missing REST Arrow end-of-stream marker")

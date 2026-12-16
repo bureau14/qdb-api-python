@@ -1,4 +1,5 @@
 # pylint: disable=C0103,C0111,C0302,W0212
+import asyncio
 import os
 import json
 import random
@@ -49,15 +50,69 @@ def _qdbd_settings():
 
 
 def override_cluster_endpoints(
-    transports=("native", "rest-http", "rest-https"), security=("insecure", "secure")
+    transports=("native", "rest-http", "rest-https"),
+    security=("insecure", "secure"),
+    query_modes=None,
 ):
     """Run an opted-in test on the selected transports and backends."""
-    endpoints = [
-        (transport, backend) for transport in transports for backend in security
-    ]
+    endpoints = []
+    for transport in transports:
+        for backend in security:
+            endpoint = (transport, backend)
+            name = "-".join(endpoint)
+            if query_modes is None:
+                endpoints.append(pytest.param(endpoint, id=name))
+                continue
+            for mode in query_modes:
+                if mode == "async" and transport == "native":
+                    continue
+                endpoints.append(pytest.param(endpoint, mode, id=f"{name}-{mode}"))
+
+    if query_modes is None:
+        return pytest.mark.parametrize("endpoint", endpoints, indirect=True)
     return pytest.mark.parametrize(
-        "endpoint", endpoints, ids=["-".join(pair) for pair in endpoints], indirect=True
+        ("endpoint", "query_mode"), endpoints, indirect=["endpoint"], scope="module"
     )
+
+
+@pytest.fixture
+def rest_query(query_mode, cluster_settings):
+    """Open a REST query and optionally collect its batches before closing."""
+
+    def execute(query, *, collect=True, **kwargs):
+        if query_mode == "sync":
+            with quasardb.Cluster(**cluster_settings) as conn:
+                with conn.stream_query(query, **kwargs) as stream:
+                    return list(stream) if collect else None
+
+        async def run():
+            async with quasardb.AsyncRestCluster(**cluster_settings) as conn:
+                async with conn.stream_query_async(query, **kwargs) as stream:
+                    return [batch async for batch in stream] if collect else None
+
+        return asyncio.run(run())
+
+    return execute
+
+
+@pytest.fixture
+def adapter_query(query_mode, cluster_settings, qdbd_connection):
+    def execute(adapter, query, *, stream=False, **kwargs):
+        if query_mode == "sync":
+            if stream:
+                return list(adapter.stream_query(qdbd_connection, query, **kwargs))
+            return adapter.query(qdbd_connection, query, **kwargs)
+
+        async def run():
+            async with quasardb.AsyncRestCluster(**cluster_settings) as conn:
+                if stream:
+                    batches = adapter.stream_query_async(conn, query, **kwargs)
+                    return [batch async for batch in batches]
+                return await adapter.query_async(conn, query, **kwargs)
+
+        return asyncio.run(run())
+
+    return execute
 
 
 @pytest.fixture(scope="module")
@@ -1085,3 +1140,9 @@ def mock_failure_options(mock_failure_count):
 def rest_connection(cluster_settings):
     with quasardb.Cluster(**cluster_settings) as conn:
         yield conn
+
+
+@pytest.fixture
+def async_rest_connection(cluster_settings):
+    """Leave entry and closure to the test so both run on its event loop."""
+    return quasardb.AsyncRestCluster(**cluster_settings)
