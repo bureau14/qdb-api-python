@@ -196,37 +196,17 @@ class _RestConnection:
         _validate_batch_size(batch_size)
         return {
             "method": "POST",
-            "path": "query",
+            "url": "query",
             "params": {"batch_size": batch_size},
             "content": query.encode("utf-8"),
             "headers": {"Content-Type": "text/plain", "Accept": _arrow_stream},
         }
 
-    def _authorized_request(
-        self,
-        method: str,
-        path: str,
-        *,
-        headers: Optional[Dict[str, str]] = None,
-        params: Optional[Dict[str, Any]] = None,
-        content: Optional[bytes] = None,
-        json: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[Dict[str, str], Dict[str, Any]]:
-        """Return the token pair with the request so a 401 identifies the rejected pair."""
-        # A retry must send the whole body again. An iterator may already be exhausted.
-        if content is not None and not isinstance(content, bytes):
-            raise TypeError("REST request content must be bytes")
+    def _authorize_request(self, request: Dict[str, Any]) -> Dict[str, str]:
+        """Set the bearer header and return the token pair this attempt can reject."""
         tokens = self._tokens
-        request_headers = httpx.Headers(headers)
-        request_headers["Authorization"] = "Bearer " + tokens["access_token"]
-        return tokens, {
-            "method": method,
-            "url": path,
-            "headers": request_headers,
-            "params": params,
-            "content": content,
-            "json": json,
-        }
+        request["headers"]["Authorization"] = "Bearer " + tokens["access_token"]
+        return tokens
 
 
 def _can_retry_request(response: httpx.Response, *, attempt: int) -> bool:
@@ -234,15 +214,21 @@ def _can_retry_request(response: httpx.Response, *, attempt: int) -> bool:
     return response.status_code == 401 and attempt == 0
 
 
-def _http_error(status: int, body: bytes, *, query: bool) -> Error:
-    """Map the HTTP status to an API exception with any server-provided detail."""
-    message = "REST HTTP {}".format(status)
+def _error_detail(body: bytes) -> Optional[str]:
+    """Extract the server's detail when the error body is a JSON object."""
     try:
         problem = json.loads(body) if body else None
     except ValueError:
-        problem = None
+        return None
     detail = problem.get("detail") if isinstance(problem, dict) else None
-    if isinstance(detail, str) and detail:
+    return detail if isinstance(detail, str) else None
+
+
+def _http_error(status: int, body: bytes, *, query: bool) -> Error:
+    """Map the HTTP status to an API exception with any server-provided detail."""
+    message = "REST HTTP {}".format(status)
+    detail = _error_detail(body)
+    if detail:
         message += ": " + detail
     if status == 503:
         return TryAgainError(message)
@@ -289,17 +275,14 @@ class RestCluster(_RestConnection):
             endpoint, payload = self._accept_auth_response(endpoint, response)
 
     @contextmanager
-    def _request(
-        self, method: str, path: str, **kwargs: Any
-    ) -> Iterator[httpx.Response]:
+    def _request(self, request: Dict[str, Any]) -> Iterator[httpx.Response]:
         """Yield the final open response for the caller to check and consume.
 
-        Accept params, headers and a replayable bytes or JSON body. Close the
-        first 401 before refreshing. Exit closes the response on every path.
+        Close the first 401 before refreshing. Each attempt sets its own
+        authorization header. Exit closes the response on every path.
         """
-        self._require_open()
         for attempt in range(2):
-            tokens, request = self._authorized_request(method, path, **kwargs)
+            tokens = self._authorize_request(request)
             with self._client.stream(**request) as response:
                 if not _can_retry_request(response, attempt=attempt):
                     yield response
@@ -364,7 +347,7 @@ class RestCluster(_RestConnection):
         ...     for batch in batches:
         ...         process(batch["price"])
         """
-        with self._request(**self._query_request(query, batch_size)) as response:
+        with self._request(self._query_request(query, batch_size)) as response:
             if response.status_code != 200:
                 try:
                     body = response.read()
@@ -443,17 +426,14 @@ class AsyncRestCluster(_RestConnection):
             endpoint, payload = self._accept_auth_response(endpoint, response)
 
     @asynccontextmanager
-    async def _request(
-        self, method: str, path: str, **kwargs: Any
-    ) -> AsyncIterator[httpx.Response]:
+    async def _request(self, request: Dict[str, Any]) -> AsyncIterator[httpx.Response]:
         """Yield the final open response for the caller to check and consume.
 
-        Accept params, headers and a replayable bytes or JSON body. Close the
-        first 401 before refreshing. Exit closes the response on every path.
+        Close the first 401 before refreshing. Each attempt sets its own
+        authorization header. Exit closes the response on every path.
         """
-        self._require_open()
         for attempt in range(2):
-            tokens, request = self._authorized_request(method, path, **kwargs)
+            tokens = self._authorize_request(request)
             async with self._client.stream(**request) as response:
                 if not _can_retry_request(response, attempt=attempt):
                     yield response
@@ -502,7 +482,7 @@ class AsyncRestCluster(_RestConnection):
         ...     async for batch in batches:
         ...         process(batch["price"])
         """
-        async with self._request(**self._query_request(query, batch_size)) as response:
+        async with self._request(self._query_request(query, batch_size)) as response:
             if response.status_code != 200:
                 try:
                     body = await response.aread()
