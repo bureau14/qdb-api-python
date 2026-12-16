@@ -166,7 +166,7 @@ class _RestConnection:
         if endpoint == "auth/refresh" and response.status_code == 401:
             return False
         if response.status_code != 200:
-            _raise_status_error(response)
+            raise _http_error(response.status_code, response.content, query=False)
         try:
             tokens = response.json()
             access, renewal = tokens["access_token"], tokens["refresh_token"]
@@ -229,22 +229,21 @@ def _can_retry_request(response: httpx.Response, *, attempt: int) -> bool:
     return response.status_code == 401 and attempt == 0
 
 
-def _raise_status_error(response: httpx.Response, *, query: bool = False) -> None:
-    """Raise the API exception with the server's error detail, if available."""
-    status = response.status_code
+def _http_error(status: int, body: bytes, *, query: bool) -> Error:
+    """Map the HTTP status to an API exception with any server-provided detail."""
     message = "REST HTTP {}".format(status)
     try:
-        problem = json.loads(response.content)
-    except (httpx.ResponseNotRead, ValueError):
+        problem = json.loads(body) if body else None
+    except ValueError:
         problem = None
     detail = problem.get("detail") if isinstance(problem, dict) else None
     if isinstance(detail, str) and detail:
         message += ": " + detail
     if status == 503:
-        raise TryAgainError(message)
+        return TryAgainError(message)
     if query and status == 400:
-        raise InvalidQueryError(message)
-    raise Error(message)
+        return InvalidQueryError(message)
+    return Error(message)
 
 
 def _validate_batch_size(batch_size: int) -> None:
@@ -302,16 +301,6 @@ class RestCluster(_RestConnection):
                     return
             with self._auth_lock:
                 self._authenticate(rejected=tokens)
-
-    @staticmethod
-    def _raise_http_error(response: httpx.Response, *, query: bool = False) -> None:
-        """Read the error detail if available and raise the mapped API exception."""
-        try:
-            response.read()
-        except (OSError, httpx.HTTPError):
-            # Preserve the status mapping even if the detail is unavailable.
-            pass
-        _raise_status_error(response, query=query)
 
     def close(self) -> None:
         """Clear credentials and close the HTTP client. Repeated calls have no effect."""
@@ -372,7 +361,12 @@ class RestCluster(_RestConnection):
         """
         with self._request(**self._query_request(query, batch_size)) as response:
             if response.status_code != 200:
-                self._raise_http_error(response, query=True)
+                try:
+                    body = response.read()
+                except (OSError, httpx.HTTPError):
+                    # An interrupted error body must preserve the HTTP status.
+                    body = b""
+                raise _http_error(response.status_code, body, query=True)
             with contextlib.closing(_stream_batches(response)) as batches:
                 yield batches
 
@@ -462,18 +456,6 @@ class AsyncRestCluster(_RestConnection):
             async with self._auth_lock:
                 await self._authenticate(rejected=tokens)
 
-    @staticmethod
-    async def _raise_http_error(
-        response: httpx.Response, *, query: bool = False
-    ) -> None:
-        """Read the error detail if available and raise the mapped API exception."""
-        try:
-            await response.aread()
-        except (OSError, httpx.HTTPError):
-            # Preserve the status mapping even if the detail is unavailable.
-            pass
-        _raise_status_error(response, query=query)
-
     @asynccontextmanager
     async def stream_query_async(
         self, query: str, *, batch_size: int = 2048
@@ -517,7 +499,12 @@ class AsyncRestCluster(_RestConnection):
         """
         async with self._request(**self._query_request(query, batch_size)) as response:
             if response.status_code != 200:
-                await self._raise_http_error(response, query=True)
+                try:
+                    body = await response.aread()
+                except (OSError, httpx.HTTPError):
+                    # An interrupted error body must preserve the HTTP status.
+                    body = b""
+                raise _http_error(response.status_code, body, query=True)
             batches = _stream_batches_async(response)
             try:
                 yield batches
