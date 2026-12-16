@@ -238,7 +238,7 @@ def test_rest_sync_query_runs_inside_an_event_loop(cluster_settings):
 
 
 @conftest.override_cluster_endpoints(transports=("rest-http",), security=("insecure",))
-def test_rest_sync_connection_two_threads(rest_connection):
+def test_rest_sync_connection_allows_overlapping_streams(rest_connection):
     # Each worker waits at the barrier after opening its response. The second
     # arrival releases both workers to read their first batch. If the connection
     # serializes the streams, the first worker times out waiting for the second.
@@ -255,17 +255,26 @@ def test_rest_sync_connection_two_threads(rest_connection):
         assert list(pool.map(query, [41, 42])) == [[41], [42]]
 
 
-requires_asyncio_barrier = pytest.mark.skipif(
-    not hasattr(asyncio, "Barrier"), reason="requires asyncio.Barrier"
-)
+class _AsyncPairBarrier:
+    """Release both tasks once the second task arrives. Use once per pair."""
+
+    def __init__(self):
+        self._first_arrived = False
+        self._both_arrived = asyncio.Event()
+
+    async def wait(self):
+        if self._first_arrived:
+            self._both_arrived.set()
+        else:
+            self._first_arrived = True
+            await self._both_arrived.wait()
 
 
 @conftest.override_cluster_endpoints(transports=("rest-http",), security=("insecure",))
-@requires_asyncio_barrier
-def test_async_rest_concurrent_queries(async_rest_connection):
+def test_async_rest_connection_allows_overlapping_streams(async_rest_connection):
     async def run():
         async with async_rest_connection as conn:
-            both_open = asyncio.Barrier(2)
+            both_open = _AsyncPairBarrier()
 
             async def query(value):
                 async with conn.stream_query_async(
@@ -333,13 +342,12 @@ def test_async_rest_lifecycle(async_rest_connection, cluster_settings):
 
 
 @conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
-@requires_asyncio_barrier
 def test_concurrent_async_queries_share_refresh(async_rest_connection):
     """Ensure two rejected requests share one refresh on a live connection."""
 
     async def run():
         actions = []
-        both_sent = asyncio.Barrier(2)
+        both_sent = _AsyncPairBarrier()
 
         async def record_request(request):
             actions.append(request.url.path.rsplit("/", 1)[-1])
@@ -391,9 +399,7 @@ def arrow_bytes():
     return sink.getvalue().to_pybytes()
 
 
-@pytest.mark.parametrize(
-    "query_mode", ["sync", pytest.param("async", marks=requires_asyncio_barrier)]
-)
+@pytest.mark.parametrize("query_mode", ["sync", "async"])
 @pytest.mark.parametrize(
     "refresh_status, recovery",
     [(200, ["refresh"]), (401, ["refresh", "login"])],
@@ -424,7 +430,7 @@ def test_overlapping_rejections_with_identical_tokens(
         return httpx.Response(200, stream=httpx.ByteStream(arrow_bytes))
 
     async def run():
-        both_sent = asyncio.Barrier(2)
+        both_sent = _AsyncPairBarrier()
 
         async def handle_async(request):
             response = respond(request)
