@@ -94,6 +94,23 @@ def _rest_base_url(uri: str, enable_encryption: bool) -> str:
     return endpoint._replace(path=endpoint.path.rstrip("/") + "/api/v2/").geturl()
 
 
+def _parse_tokens(response: httpx.Response) -> Dict[str, str]:
+    """Validate the authentication response and return a fresh token pair."""
+    if response.status_code != 200:
+        raise _http_error(response.status_code, response.content, query=False)
+    try:
+        tokens = response.json()
+        access, renewal = tokens["access_token"], tokens["refresh_token"]
+    except (ValueError, TypeError, KeyError):
+        # Decoder exceptions may retain a response body containing tokens.
+        access = renewal = None
+    if not (
+        isinstance(access, str) and access and isinstance(renewal, str) and renewal
+    ):
+        raise Error("Unable to read REST authentication response")
+    return {"access_token": access, "refresh_token": renewal}
+
+
 class _RestConnection:
     """Share HTTP client settings, authentication and request construction
     between the synchronous and asynchronous REST clients.
@@ -144,41 +161,29 @@ class _RestConnection:
         """Return the configured URI throughout the connection lifetime."""
         return self._uri
 
-    def _auth_requests(
-        self, rejected: Optional[Dict[str, str]]
-    ) -> Iterator[Tuple[str, Dict[str, str]]]:
-        """Log in initially or refresh the rejected token pair if it is current.
+    def _auth_request(
+        self, rejected: Optional[Dict[str, str]] = None
+    ) -> Tuple[Optional[str], Optional[Dict[str, str]]]:
+        """Select login, refresh, or no request if another caller already refreshed."""
+        if rejected is None:
+            return "auth/login", self._credentials
 
-        A stale rejection needs no request. If the server rejects the refresh
-        with HTTP 401, the caller continues to the login request.
-        """
-        if rejected is not None:
-            # Two requests can send the same token before either takes the lock.
-            # The first refresh installs a new token pair. Compare by identity
-            # because the server can return the same token strings again.
-            if rejected is not self._tokens:
-                return
-            yield "auth/refresh", {"refresh_token": rejected["refresh_token"]}
-        yield "auth/login", self._credentials
+        # Two requests can send the same token before either takes the lock.
+        # The first refresh installs a new token pair. Compare by identity
+        # because the server can return the same token strings again.
+        if rejected is not self._tokens:
+            return None, None
+        return "auth/refresh", {"refresh_token": rejected["refresh_token"]}
 
-    def _accept_auth_response(self, endpoint: str, response: httpx.Response) -> bool:
-        """Publish the tokens or return False if a refresh rejection requires login."""
+    def _accept_auth_response(
+        self, endpoint: str, response: httpx.Response
+    ) -> Tuple[Optional[str], Optional[Dict[str, str]]]:
+        """Request login after a rejected refresh or install the new token pair."""
         if endpoint == "auth/refresh" and response.status_code == 401:
-            return False
-        if response.status_code != 200:
-            raise _http_error(response.status_code, response.content, query=False)
-        try:
-            tokens = response.json()
-            access, renewal = tokens["access_token"], tokens["refresh_token"]
-        except (ValueError, TypeError, KeyError):
-            # Decoder exceptions may retain a response body containing tokens.
-            access = renewal = None
-        if not (
-            isinstance(access, str) and access and isinstance(renewal, str) and renewal
-        ):
-            raise Error("Unable to read REST authentication response")
-        self._tokens = {"access_token": access, "refresh_token": renewal}
-        return True
+            return self._auth_request()
+
+        self._tokens = _parse_tokens(response)
+        return None, None
 
     def _require_open(self) -> None:
         """Check that the caller can send requests on this connection."""
@@ -278,10 +283,10 @@ class RestCluster(_RestConnection):
 
     def _authenticate(self, rejected: Optional[Dict[str, str]] = None) -> None:
         """Log in or refresh the rejected token pair if it is still current."""
-        for endpoint, payload in self._auth_requests(rejected):
+        endpoint, payload = self._auth_request(rejected)
+        while endpoint is not None:
             response = self._client.post(endpoint, json=payload)
-            if self._accept_auth_response(endpoint, response):
-                return
+            endpoint, payload = self._accept_auth_response(endpoint, response)
 
     @contextmanager
     def _request(
@@ -432,10 +437,10 @@ class AsyncRestCluster(_RestConnection):
 
     async def _authenticate(self, rejected: Optional[Dict[str, str]] = None) -> None:
         """Log in or refresh the rejected token pair if it is still current."""
-        for endpoint, payload in self._auth_requests(rejected):
+        endpoint, payload = self._auth_request(rejected)
+        while endpoint is not None:
             response = await self._client.post(endpoint, json=payload)
-            if self._accept_auth_response(endpoint, response):
-                return
+            endpoint, payload = self._accept_auth_response(endpoint, response)
 
     @asynccontextmanager
     async def _request(
