@@ -169,8 +169,8 @@ class _RestConnection:
             return "auth/login", self._credentials
 
         # Two requests can send the same token before either takes the lock.
-        # The first refresh installs a new token pair. Compare by identity
-        # because the server can return the same token strings again.
+        # If another caller already replaced the rejected pair, retry with
+        # the current tokens instead of refreshing a second time.
         if rejected is not self._tokens:
             return None, None
         return "auth/refresh", {"refresh_token": rejected["refresh_token"]}
