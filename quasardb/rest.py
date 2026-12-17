@@ -18,10 +18,12 @@ from typing import (
     Dict,
     Generator,
     Iterator,
+    List,
     Optional,
+    Sequence,
     Tuple,
 )
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import numpy as np
 
@@ -34,6 +36,10 @@ except ImportError as exc:
     ) from exc
 
 from .quasardb import (
+    AliasAlreadyExistsError,
+    AliasNotFoundError,
+    ColumnInfo,
+    ColumnType,
     Error,
     InvalidArgumentError,
     InvalidHandleError,
@@ -46,6 +52,16 @@ from .typing import MaskedArrayAny
 logger = logging.getLogger(__name__)
 
 _arrow_stream = "application/vnd.apache.arrow.stream"
+
+
+_column_types = {
+    "blob": ColumnType.Blob,
+    "double": ColumnType.Double,
+    "int64": ColumnType.Int64,
+    "string": ColumnType.String,
+    "symbol": ColumnType.Symbol,
+    "timestamp": ColumnType.Timestamp,
+}
 
 
 def _credentials(
@@ -279,7 +295,7 @@ def _error_detail(body: bytes) -> Optional[str]:
     return detail if isinstance(detail, str) else None
 
 
-def _http_error(status: int, body: bytes, *, query: bool) -> Error:
+def _http_error(status: int, body: bytes, *, query: bool, endpoint: str = "") -> Error:
     """Map the HTTP status to an API exception with any server-provided detail."""
     message = "REST HTTP {}".format(status)
     detail = _error_detail(body)
@@ -289,6 +305,13 @@ def _http_error(status: int, body: bytes, *, query: bool) -> Error:
         return TryAgainError(message)
     if query and status == 400:
         return InvalidQueryError(message)
+    if endpoint:
+        if status == 404:
+            return AliasNotFoundError(message)
+        if status == 409 and endpoint == "tables":
+            return AliasAlreadyExistsError(message)
+        if status == 400:
+            return InvalidArgumentError(message)
     return Error(message)
 
 
@@ -369,6 +392,26 @@ class RestCluster(_RestConnection):
 
     def is_open(self) -> bool:
         return not self._client.is_closed
+
+    def table(self, name: str) -> RestTable:
+        """Return a table handle whose schema is loaded on demand."""
+        self._require_open()
+        return RestTable(self, name)
+
+    def _ingest(self, request: Dict[str, Any]) -> bytes:
+        """Consume the response before the request context closes it."""
+        self._require_open()
+        with self._client.stream(**request, auth=self._auth) as response:
+            if response.is_success:
+                # A lost acknowledgement leaves the outcome uncertain.
+                return response.read()
+            try:
+                body = response.read()
+            except (OSError, httpx.HTTPError):
+                body = b""
+            raise _http_error(
+                response.status_code, body, query=False, endpoint=request["url"]
+            )
 
     @contextmanager
     def stream_query(
@@ -516,6 +559,27 @@ class AsyncRestCluster(_RestConnection):
         if not self.is_open():
             raise InvalidHandleError("REST connection is not open")
 
+    def table(self, name: str) -> AsyncRestTable:
+        """Return a table handle whose schema is loaded on demand."""
+        self._require_open()
+        return AsyncRestTable(self, name)
+
+    async def _ingest(self, request: Dict[str, Any]) -> bytes:
+        """Consume the response before the request context closes it."""
+        self._require_open()
+        assert self._client is not None
+        async with self._client.stream(**request, auth=self._auth) as response:
+            if response.is_success:
+                # A lost acknowledgement leaves the outcome uncertain.
+                return await response.aread()
+            try:
+                body = await response.aread()
+            except (OSError, httpx.HTTPError):
+                body = b""
+            raise _http_error(
+                response.status_code, body, query=False, endpoint=request["url"]
+            )
+
     @asynccontextmanager
     async def stream_query_async(
         self, query: str, *, batch_size: int = 2048
@@ -578,6 +642,109 @@ class AsyncRestCluster(_RestConnection):
                 yield batches
             finally:
                 await batches.aclose()
+
+
+class _RestTable:
+    def __init__(self, name: str) -> None:
+        self._name = name
+        self._columns: Optional[List[Tuple[ColumnType, str, str]]] = None
+
+    def get_name(self) -> str:
+        return self._name
+
+    def _schema_request(self) -> Dict[str, Any]:
+        return {
+            "method": "GET",
+            "url": "tables/" + quote(self._name, safe=""),
+            "headers": {},
+        }
+
+    def _cache_schema(self, body: bytes) -> None:
+        # The REST schema includes the implicit index. Native list_columns
+        # exposes only data columns, in their positional write order.
+        self._columns = [
+            (_column_types[col["type"]], col["name"], col.get("symtable", ""))
+            for col in json.loads(body)["columns"]
+            if col["name"] != "$timestamp"
+        ]
+
+    def _create_request(
+        self, columns: Sequence[ColumnInfo], shard_size: datetime.timedelta
+    ) -> Dict[str, Any]:
+        column_names = {
+            column_type: name for name, column_type in _column_types.items()
+        }
+        payload_columns = []
+        for column in columns:
+            info = {"name": column.name, "type": column_names[column.type]}
+            if column.type == ColumnType.Symbol:
+                info["symtable"] = column.symtable
+            payload_columns.append(info)
+        # TODO: Ask the REST maintainer how to specify table TTL on creation.
+        payload = {
+            "name": self._name,
+            "shard_size": shard_size // datetime.timedelta(milliseconds=1),
+            "columns": payload_columns,
+        }
+        return {"method": "POST", "url": "tables", "json": payload, "headers": {}}
+
+
+class RestTable(_RestTable):
+    def __init__(self, cluster: RestCluster, name: str) -> None:
+        super().__init__(name)
+        self._cluster = cluster
+        # A concurrent lookup must finish before creation invalidates the schema.
+        self._schema_lock = threading.Lock()
+
+    def list_columns(self) -> List[ColumnInfo]:
+        """Return independent copies of the data columns in positional write order."""
+        self._cluster._require_open()
+        with self._schema_lock:
+            if self._columns is None:
+                self._cache_schema(self._cluster._ingest(self._schema_request()))
+            return [ColumnInfo(*column) for column in self._columns]
+
+    def create(
+        self,
+        columns: Sequence[ColumnInfo],
+        shard_size: datetime.timedelta = datetime.timedelta(days=1),
+    ) -> None:
+        """Create the table, raising AliasAlreadyExistsError on a conflict."""
+        self._cluster._require_open()
+        with self._schema_lock:
+            self._cluster._ingest(self._create_request(columns, shard_size))
+            # Another client may have dropped the table since our last lookup.
+            # After a successful create, reload the new schema on first use.
+            self._columns = None
+
+
+class AsyncRestTable(_RestTable):
+    def __init__(self, cluster: AsyncRestCluster, name: str) -> None:
+        super().__init__(name)
+        self._cluster = cluster
+        # A concurrent lookup must finish before creation invalidates the schema.
+        self._schema_lock = asyncio.Lock()
+
+    async def list_columns_async(self) -> List[ColumnInfo]:
+        """Return independent copies of the data columns in positional write order."""
+        self._cluster._require_open()
+        async with self._schema_lock:
+            if self._columns is None:
+                self._cache_schema(await self._cluster._ingest(self._schema_request()))
+            return [ColumnInfo(*column) for column in self._columns]
+
+    async def create_async(
+        self,
+        columns: Sequence[ColumnInfo],
+        shard_size: datetime.timedelta = datetime.timedelta(days=1),
+    ) -> None:
+        """Create the table, raising AliasAlreadyExistsError on a conflict."""
+        self._cluster._require_open()
+        async with self._schema_lock:
+            await self._cluster._ingest(self._create_request(columns, shard_size))
+            # Another client may have dropped the table since our last lookup.
+            # After a successful create, reload the new schema on first use.
+            self._columns = None
 
 
 _fixed_width_dtypes = {pa.int64(): np.dtype("int64"), pa.float64(): np.dtype("float64")}

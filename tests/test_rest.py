@@ -52,7 +52,7 @@ def test_cluster_selects_transport_by_uri_and_matches_direct_connection(
     )
     assert isinstance(qdbd_connection, expected_type)
     if uri.startswith("http"):
-        assert not hasattr(qdbd_connection, "table")
+        assert hasattr(qdbd_connection, "table")
         assert not hasattr(qdbd_connection, "stream_query_async")
     assert isinstance(qdbd_connection, quasardb.Cluster) == (
         expected_type is quasardb.quasardb.Cluster
