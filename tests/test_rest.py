@@ -1,4 +1,4 @@
-"""Exercise REST dispatch, authentication and streaming against a live server."""
+"""Exercise REST dispatch, authentication, streaming and ingestion against a live server."""
 
 import asyncio
 import json
@@ -9,11 +9,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import numpy as np
+import pyarrow as pa
 import pytest
 import conftest
 import quasardb
 import quasardb.numpy as qdbnp
 import quasardb.pandas as qdbpd
+import quasardb.rest as rest
 
 
 @pytest.mark.parametrize(
@@ -557,3 +559,132 @@ def test_rest_stream_failure_is_terminal(query_mode, cluster_settings, error):
                     next(stream)
             assert responses[0].is_closed
             assert _answer(conn) == [42]
+
+
+@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
+def test_rest_table_and_writer_async(
+    async_rest_connection, native_connection, table_name
+):
+    index = np.array(["2026-01-01"], dtype="datetime64[ns]")
+
+    async def write_and_query():
+        # Create, inspect, write, and query on the same connection and event loop.
+        async with async_rest_connection as conn:
+            table = conn.table(table_name)
+            columns = [quasardb.ColumnInfo(quasardb.ColumnType.Int64, "count")]
+            await table.create_async(columns)
+            returned = await table.list_columns_async()
+            # Neither editing a returned ColumnInfo nor a failed create should
+            # change the cached schema used by push_async.
+            returned[0].name = "renamed"
+            with pytest.raises(quasardb.AliasAlreadyExistsError):
+                await table.create_async(
+                    [quasardb.ColumnInfo(quasardb.ColumnType.Double, "other")]
+                )
+            assert [column.name for column in await table.list_columns_async()] == [
+                "count"
+            ]
+            data = rest.RestWriterData()
+            data.append(table, index, [np.ma.array([42], dtype=np.int64)])
+            await conn.writer().push_async(data)
+            _, result = await qdbnp.query_async(
+                conn, f'SELECT "count" FROM "{table_name}"', dict=True
+            )
+            return result["count"].tolist()
+
+    assert asyncio.run(write_and_query()) == [42]
+    native_table = native_connection.table(table_name)
+    stored_index, stored_columns = qdbnp.read_arrays(native_connection, [native_table])
+    np.testing.assert_array_equal(stored_index, index)
+    assert stored_columns["count"].tolist() == [42]
+
+
+@conftest.override_cluster_endpoints(transports=("rest-http",), security=("insecure",))
+@pytest.mark.parametrize(
+    "options, expected_rows",
+    [
+        ({"deduplicate": True}, 3),
+        ({"deduplication_mode": "drop"}, 3),
+        ({"deduplication_mode": "invalid"}, 3),
+        ({"deduplicate": True, "deduplication_mode": "drop"}, 1),
+    ],
+)
+def test_direct_writer_deduplication(
+    rest_connection,
+    async_rest_connection,
+    native_connection,
+    table_name,
+    options,
+    expected_rows,
+):
+    table = rest_connection.table(table_name)
+    table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "n")])
+    index = np.array(["2026-01-01"], dtype="datetime64[ns]")
+    columns = [np.ma.array([42], dtype=np.int64)]
+    data = rest.RestWriterData()
+    data.append(table, index, columns)
+    writer = rest_connection.writer()
+    # Seed one row so both direct writers encounter a duplicate.
+    writer.push(data)
+    writer.push(data, **options)
+
+    async def write_again():
+        async with async_rest_connection as conn:
+            data = rest.RestWriterData()
+            data.append(conn.table(table_name), index, columns)
+            await conn.writer().push_async(data, **options)
+
+    asyncio.run(write_again())
+    _, stored = qdbnp.read_arrays(
+        native_connection, [native_connection.table(table_name)]
+    )
+    assert stored["n"].tolist() == [42] * expected_rows
+
+
+def test_rest_ipc_preserves_explicit_validity():
+    index = np.arange(2).astype("datetime64[ns]")
+    schema = pa.schema(
+        [
+            ("$table", pa.string()),
+            ("$timestamp", pa.timestamp("ns")),
+            ("x", pa.float64()),
+            ("ts", pa.timestamp("ns")),
+        ]
+    )
+    columns = [
+        np.ma.array([np.nan, 1.0], mask=[False, True]),
+        np.ma.array(
+            np.array(["NaT", "2026-01-01"], dtype="datetime64[ns]"), mask=[False, True]
+        ),
+    ]
+    (body,) = rest._row_bodies("sample", index, columns, schema)
+    batch = pa.ipc.open_stream(body).read_next_batch()
+    assert batch.column(0).to_pylist() == ["sample", "sample"]
+    assert np.isnan(batch.column(2)[0].as_py())
+    assert batch.column(3).cast(pa.int64()).to_pylist() == [-(2**63), None]
+    assert batch.column(2).is_null().to_pylist() == [False, True]
+
+
+@conftest.override_cluster_endpoints(transports=("rest-http",), security=("secure",))
+def test_rest_writer_submits_before_next_schema_lookup(
+    rest_connection, native_connection, table_name, cluster_settings
+):
+    table = rest_connection.table(table_name)
+    table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "n")])
+    missing = rest_connection.table(table_name + "_missing")
+    index = np.array(["2026-01-01"], dtype="datetime64[ns]")
+    data = rest.RestWriterData()
+    with quasardb.Cluster(**cluster_settings) as other:
+        foreign = other.table(table_name)
+    # The first batch should already be stored when the second lookup fails.
+    for destination in (foreign, missing):
+        data.append(destination, index, [np.ma.array([42], dtype=np.int64)])
+
+    with pytest.raises(quasardb.AliasNotFoundError):
+        rest_connection.writer().push(data)
+
+    timestamps, columns = qdbnp.read_arrays(
+        native_connection, [native_connection.table(table_name)]
+    )
+    np.testing.assert_array_equal(timestamps, index)
+    assert columns["n"].tolist() == [42]

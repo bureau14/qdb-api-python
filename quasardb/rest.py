@@ -22,6 +22,7 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
+    Union,
 )
 from urllib.parse import quote, urlsplit
 
@@ -41,19 +42,24 @@ from .quasardb import (
     ColumnInfo,
     ColumnType,
     Error,
+    IncompatibleTypeError,
     InvalidArgumentError,
     InvalidHandleError,
     InvalidQueryError,
     Options,
+    RetryOptions,
     TryAgainError,
+    WriterPushMode,
 )
-from .typing import MaskedArrayAny
+from .typing import MaskedArrayAny, NDArrayTime
 
 logger = logging.getLogger(__name__)
 
 _arrow_stream = "application/vnd.apache.arrow.stream"
 
 
+# The REST server caps the complete ingest request body at 64 MiB.
+_max_rows_body_bytes = 64 * 1024 * 1024
 _column_types = {
     "blob": ColumnType.Blob,
     "double": ColumnType.Double,
@@ -61,6 +67,19 @@ _column_types = {
     "string": ColumnType.String,
     "symbol": ColumnType.Symbol,
     "timestamp": ColumnType.Timestamp,
+}
+_arrow_types = {
+    ColumnType.Blob: pa.binary(),
+    ColumnType.Double: pa.float64(),
+    ColumnType.Int64: pa.int64(),
+    ColumnType.String: pa.string(),
+    ColumnType.Symbol: pa.string(),
+    ColumnType.Timestamp: pa.timestamp("ns"),
+}
+_push_modes = {
+    WriterPushMode.Async: "async",
+    WriterPushMode.Fast: "fast",
+    WriterPushMode.Transactional: "transactional",
 }
 
 
@@ -398,6 +417,11 @@ class RestCluster(_RestConnection):
         self._require_open()
         return RestTable(self, name)
 
+    def writer(self) -> RestWriter:
+        """Return a writer bound to this connection."""
+        self._require_open()
+        return RestWriter(self)
+
     def _ingest(self, request: Dict[str, Any]) -> bytes:
         """Consume the response before the request context closes it."""
         self._require_open()
@@ -563,6 +587,11 @@ class AsyncRestCluster(_RestConnection):
         """Return a table handle whose schema is loaded on demand."""
         self._require_open()
         return AsyncRestTable(self, name)
+
+    def writer(self) -> AsyncRestWriter:
+        """Return a writer bound to this connection."""
+        self._require_open()
+        return AsyncRestWriter(self)
 
     async def _ingest(self, request: Dict[str, Any]) -> bytes:
         """Consume the response before the request context closes it."""
@@ -745,6 +774,299 @@ class AsyncRestTable(_RestTable):
             # Another client may have dropped the table since our last lookup.
             # After a successful create, reload the new schema on first use.
             self._columns = None
+
+
+class RestWriterData:
+    """Stage table batches for RestWriter.push and AsyncRestWriter.push_async."""
+
+    def __init__(self) -> None:
+        self.batches: List[
+            Tuple[Union[RestTable, AsyncRestTable], NDArrayTime, List[MaskedArrayAny]]
+        ] = []
+
+    def append(
+        self,
+        table: Union[RestTable, AsyncRestTable],
+        index: NDArrayTime,
+        columns: List[MaskedArrayAny],
+    ) -> None:
+        """Stage normalized arrays for REST submission."""
+        # Native WriterData also requires nanoseconds. Casting integers here
+        # would silently interpret inputs such as Unix seconds as nanoseconds.
+        index = np.asarray(index)
+        if index.dtype != np.dtype("datetime64[ns]"):
+            raise IncompatibleTypeError(
+                "The write index must have dtype datetime64[ns]"
+            )
+        self.batches.append((table, index, columns))
+
+
+class _RestWriter:
+    @staticmethod
+    def _validate_push_options(
+        push_mode: WriterPushMode,
+        write_through: bool,
+        retries: Union[int, RetryOptions],
+        options: Dict[str, Any],
+    ) -> Tuple[Union[bool, List[str]], str]:
+        if not isinstance(push_mode, WriterPushMode) or push_mode not in _push_modes:
+            raise InvalidArgumentError(
+                f"REST writes do not support {push_mode} push mode"
+            )
+        if write_through is not True:
+            raise InvalidArgumentError(
+                "REST writes do not support write_through tuning"
+            )
+        if type(retries) is not int or retries != 3:
+            raise InvalidArgumentError("REST writes do not support retries tuning")
+        unsupported = [
+            key for key in options if key not in ("deduplicate", "deduplication_mode")
+        ]
+        if unsupported:
+            raise InvalidArgumentError(
+                "Unsupported REST write options: " + ", ".join(unsupported)
+            )
+
+        # Native push ignores an incomplete pair. Keep these keywords in **options
+        # so an explicit None still reaches validation when both are supplied.
+        if "deduplicate" not in options or "deduplication_mode" not in options:
+            return False, "drop"
+        return options["deduplicate"], options["deduplication_mode"]
+
+    @staticmethod
+    def _rows_request(
+        destination_columns: List[ColumnInfo],
+        push_mode: WriterPushMode,
+        deduplicate: Union[bool, List[str]],
+        deduplication_mode: str,
+    ) -> Tuple[pa.Schema, Dict[str, Any]]:
+        """Resolve the destination types and keys for this table."""
+        schema = pa.schema(
+            [("$table", pa.string()), ("$timestamp", pa.timestamp("ns"))]
+            + [(col.name, _arrow_types[col.type]) for col in destination_columns]
+        )
+        params = {"push-mode": _push_modes[push_mode]}
+        if deduplication_mode not in ("drop", "upsert"):
+            raise InvalidArgumentError(
+                f"Invalid REST deduplication mode: {deduplication_mode}"
+            )
+        if not isinstance(deduplicate, (bool, list)):
+            raise InvalidArgumentError(
+                "REST deduplicate must be a bool or list of column names"
+            )
+        if deduplicate is not False:
+            # The server requires explicit names in an enabled mode.
+            # TODO: Request a full-row option and an unambiguous column list
+            # in the REST server so it can resolve these keys itself.
+            names = (
+                schema.names[1:]
+                if not deduplicate or deduplicate is True
+                else deduplicate
+            )
+            for name in names:
+                if name not in schema.names[1:]:
+                    raise InvalidArgumentError(f"Unknown deduplication column: {name}")
+            # The server splits the URL-decoded value on commas. Escaping
+            # a comma on the wire would still give the server two names.
+            # TODO: Ask the REST maintainer whether this restriction is intended.
+            if any("," in name for name in names):
+                raise InvalidArgumentError(
+                    "REST deduplication column names cannot contain commas"
+                )
+            params["deduplication-columns"] = ",".join(names)
+            params["deduplication-mode"] = deduplication_mode
+        return schema, {
+            "method": "POST",
+            "url": "rows",
+            "params": params,
+            "headers": {"Content-Type": _arrow_stream},
+        }
+
+
+class RestWriter(_RestWriter):
+    def __init__(self, cluster: RestCluster) -> None:
+        self._cluster = cluster
+
+    def push(
+        self,
+        data: RestWriterData,
+        *,
+        push_mode: WriterPushMode = WriterPushMode.Transactional,
+        write_through: bool = True,
+        retries: Union[int, RetryOptions] = 3,
+        **options: Any,
+    ) -> None:
+        """Submit rows by table with acknowledgement determined by the push mode.
+
+        Pass deduplicate=True for full rows or a list of key columns, together
+        with deduplication_mode="drop" or "upsert". Omitting either keyword
+        disables deduplication.
+        Each row must fit in a 64 MiB request including Arrow IPC framing.
+        Earlier requests may commit if a later one fails.
+        """
+        # Each table has its own Arrow schema and may need several requests.
+        #
+        # 1. Reject options that this transport cannot honor before uploading rows.
+        # 2. Derive the schema and deduplication keys from each destination table.
+        # 3. Send that table's batches in order. A lost response leaves the
+        #    write outcome uncertain, so the writer lets the error propagate.
+
+        # 1. Check transport options.
+        self._cluster._require_open()
+        deduplicate, deduplication_mode = self._validate_push_options(
+            push_mode, write_through, retries, options
+        )
+
+        # 2. Derive the destination schema and keys.
+        for table, index, columns in data.batches:
+            if not len(index):
+                continue
+            # A foreign handle can cache a different schema for the same name.
+            # Resolve it on the writer's cluster before encoding columns in order.
+            if not isinstance(table, RestTable) or table._cluster is not self._cluster:
+                table = self._cluster.table(table.get_name())
+            schema, request = self._rows_request(
+                table.list_columns(), push_mode, deduplicate, deduplication_mode
+            )
+            # 3. Send the batches in order.
+            for body in _row_bodies(table.get_name(), index, columns, schema):
+                self._cluster._ingest(dict(request, content=body))
+
+
+class AsyncRestWriter(_RestWriter):
+    def __init__(self, cluster: AsyncRestCluster) -> None:
+        self._cluster = cluster
+
+    async def push_async(
+        self,
+        data: RestWriterData,
+        *,
+        push_mode: WriterPushMode = WriterPushMode.Transactional,
+        write_through: bool = True,
+        retries: Union[int, RetryOptions] = 3,
+        **options: Any,
+    ) -> None:
+        """Submit rows by table with acknowledgement determined by the push mode.
+
+        Pass deduplicate=True for full rows or a list of key columns, together
+        with deduplication_mode="drop" or "upsert". Omitting either keyword
+        disables deduplication.
+        Each row must fit in a 64 MiB request including Arrow IPC framing.
+        Earlier requests may commit if a later one fails.
+        """
+        # Each table has its own Arrow schema and may need several requests.
+        #
+        # 1. Reject options that this transport cannot honor before uploading rows.
+        # 2. Derive the schema and deduplication keys from each destination table.
+        # 3. Send that table's batches in order. A lost response leaves the
+        #    write outcome uncertain, so the writer lets the error propagate.
+
+        # 1. Check transport options.
+        self._cluster._require_open()
+        deduplicate, deduplication_mode = self._validate_push_options(
+            push_mode, write_through, retries, options
+        )
+
+        # 2. Derive the destination schema and keys.
+        for table, index, columns in data.batches:
+            if not len(index):
+                continue
+            # A foreign handle can cache a different schema for the same name.
+            # Resolve it on the writer's cluster before encoding columns in order.
+            if (
+                not isinstance(table, AsyncRestTable)
+                or table._cluster is not self._cluster
+            ):
+                table = self._cluster.table(table.get_name())
+            schema, request = self._rows_request(
+                await table.list_columns_async(),
+                push_mode,
+                deduplicate,
+                deduplication_mode,
+            )
+            # 3. Send the batches in order.
+            for body in _row_bodies(table.get_name(), index, columns, schema):
+                await self._cluster._ingest(dict(request, content=body))
+
+
+def _row_bodies(
+    name: str,
+    index: NDArrayTime,
+    columns: List[MaskedArrayAny],
+    schema: pa.Schema,
+) -> Iterator[bytes]:
+    """Yield IPC bodies in row order, raising if a single row exceeds the cap."""
+    # Recursive bisection keeps each half contiguous and visits the earlier
+    # half first. Every emitted body must pass its own complete IPC size check.
+    body = _serialize_rows(name, index, columns, schema)
+    if body is not None:
+        yield body
+        return
+    if len(index) == 1:
+        raise InvalidArgumentError("A single row exceeds the REST request body limit")
+
+    midpoint = len(index) // 2
+    for rows in (slice(0, midpoint), slice(midpoint, None)):
+        yield from _row_bodies(
+            name, index[rows], [column[rows] for column in columns], schema
+        )
+
+
+def _serialize_rows(
+    name: str,
+    index: NDArrayTime,
+    columns: List[MaskedArrayAny],
+    schema: pa.Schema,
+) -> Optional[bytes]:
+    """Encode a candidate IPC stream or report that it needs a smaller slice."""
+    # Measure size at increasing cost. Only the complete stream proves that
+    # the candidate fits in a request.
+    #
+    # 1. Reject candidates whose mandatory fields alone exceed the cap.
+    # 2. Encode typed arrays and check their record batch before allocating
+    #    the IPC output buffer.
+    # 3. Count all stream bytes before returning a request body.
+
+    # 1. Check the mandatory fields.
+    # The name bytes, UTF-8 offset and timestamp give a lower bound before
+    # Arrow allocates buffers. Data columns and IPC framing can raise the size.
+    if len(index) * (len(name.encode("utf-8")) + 4 + 8) > _max_rows_body_bytes:
+        return None
+
+    # 2. Encode and measure the record batch.
+    if len(columns) != len(schema) - 2:
+        raise InvalidArgumentError("Column count does not match the REST table schema")
+    try:
+        arrays = [
+            pa.array([name] * len(index), type=pa.string()),
+            pa.array(index, type=pa.timestamp("ns")),
+        ]
+        for field, column in zip(list(schema)[2:], columns):
+            values = column.data
+            if values.dtype.kind in ("S", "U"):
+                # Arrow's fixed-width NumPy conversion stops at the first NUL.
+                values = values.astype(object)
+            arrays.append(
+                pa.array(values, mask=np.ma.getmaskarray(column), type=field.type)
+            )
+    except pa.ArrowCapacityError:
+        # Arrow can exhaust the offset range before measuring the candidate.
+        # Returning None lets the caller split a batch or report an oversized row.
+        return None
+
+    batch = pa.RecordBatch.from_arrays(arrays, schema=schema)
+    if pa.ipc.get_record_batch_size(batch) > _max_rows_body_bytes:
+        return None
+
+    # 3. Check the complete stream.
+    with pa.BufferOutputStream() as output:
+        with pa.ipc.new_stream(output, schema) as stream:
+            stream.write_batch(batch)
+        body = output.getvalue()
+    # Copy to immutable bytes so HTTPX can replay the body after a 401 even
+    # after the Arrow output stream closes. The batch size omits the stream
+    # schema and end marker.
+    return body.to_pybytes() if body.size <= _max_rows_body_bytes else None
 
 
 _fixed_width_dtypes = {pa.int64(): np.dtype("int64"), pa.float64(): np.dtype("float64")}
