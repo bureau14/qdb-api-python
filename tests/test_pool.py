@@ -3,6 +3,7 @@ import pytest
 import conftest
 import quasardb
 import quasardb.pool as pool
+import quasardb.table_cache as table_cache
 
 
 @conftest.override_cluster_endpoints()
@@ -113,3 +114,19 @@ def test_positional_args_decorator(entry_name):
         _test_positional_args_decorator_impl(entry_name, entry_name),
         pool.SessionWrapper,
     )
+
+
+@conftest.override_cluster_endpoints(transports=("rest-http",), security=("secure",))
+def test_pooled_rest_bypasses_native_table_cache(
+    cluster_settings, native_connection, table_name
+):
+    table = native_connection.table(table_name)
+    table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "n")])
+    table_cache.store(table)
+    with pool.SingletonPool(**cluster_settings) as p:
+        with p.connect() as conn:
+            handle = table_cache.lookup(table_name, conn)
+            assert handle is not table
+            assert table_cache.resolve(handle, conn) is handle
+            assert handle.list_columns()[0].name == "n"
+    assert table_cache.lookup(table_name, native_connection) is table

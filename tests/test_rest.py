@@ -641,6 +641,121 @@ def test_direct_writer_deduplication(
     assert stored["n"].tolist() == [42] * expected_rows
 
 
+@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
+def test_rest_deduplication_rejects_comma_in_column_name(rest_connection, table_name):
+    table = rest_connection.table(table_name)
+    table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "a,b")])
+    # The client rejects this key before the server can split it into two names.
+    with pytest.raises(quasardb.InvalidArgumentError, match="cannot contain commas"):
+        qdbnp.write_arrays(
+            [np.array([42])],
+            rest_connection,
+            table,
+            index=np.array(["2026-01-01"], dtype="datetime64[ns]"),
+            deduplicate=True,
+        )
+
+
+@conftest.override_cluster_endpoints(transports=("rest-https",), security=("secure",))
+def test_rest_writer_options_and_empty_input(rest_connection, table_name):
+    conn = rest_connection
+    table = conn.table(table_name)
+    with pytest.raises(quasardb.AliasNotFoundError):
+        table.list_columns()
+    table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "n")])
+    table.list_columns()
+    requests = []
+    conn._client.event_hooks["request"].append(requests.append)
+    index = np.array(["2026-01-01"], dtype="datetime64[ns]")
+    values = np.array([42])
+    qdbnp.write_arrays([values[:0]], conn, table, index=index[:0])
+    for options in (
+        {"retries": 0},
+        {"write_through": False},
+        {"truncate_range": ()},
+        {"push_mode": quasardb.WriterPushMode.Truncate},
+        {"unsupported": True},
+    ):
+        with pytest.raises(quasardb.InvalidArgumentError):
+            qdbnp.write_arrays([values], conn, table, index=index, **options)
+    data = rest.RestWriterData()
+    data.append(table, index, [np.ma.array(values)])
+    for options in (
+        {"deduplicate": True, "deduplication_mode": None},
+        {"deduplicate": None, "deduplication_mode": "drop"},
+        {"deduplicate": False, "deduplication_mode": "invalid"},
+    ):
+        with pytest.raises(quasardb.InvalidArgumentError):
+            conn.writer().push(data, **options)
+    assert not requests
+    for mode in ("Transactional", "Fast", "Async"):
+        qdbnp.write_arrays(
+            [values],
+            conn,
+            table,
+            index=index,
+            push_mode=getattr(quasardb.WriterPushMode, mode),
+        )
+        assert requests[-1].url.params["push-mode"] == mode.lower()
+
+
+@conftest.override_cluster_endpoints(transports=("rest-http",), security=("secure",))
+def test_rest_split_write_stops_after_lost_ack(
+    rest_connection, table_name, monkeypatch, native_connection
+):
+    # Let the server commit the second batch, then interrupt the real response.
+    # The writer must stop here because replaying the batch could duplicate rows.
+    class LostAck(httpx.SyncByteStream):
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __iter__(self):
+            yield from self.stream
+            raise httpx.ReadTimeout("lost acknowledgement")
+
+        def close(self):
+            self.stream.close()
+
+    conn = rest_connection
+    table = conn.table(table_name)
+    table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "n")])
+    table.list_columns()
+    index = np.arange(128).astype("datetime64[ns]") + np.datetime64(
+        "2026-01-01", "ns"
+    ).astype(np.int64)
+    values = np.arange(len(index))
+    responses = []
+
+    def interrupt_second(response):
+        responses.append(response)
+        if len(responses) == 2:
+            response.stream = LostAck(response.stream)
+
+    conn._client.event_hooks["response"].append(interrupt_second)
+    monkeypatch.setattr(rest, "_max_rows_body_bytes", 1024)
+    with pytest.raises(httpx.ReadTimeout, match="lost acknowledgement"):
+        qdbnp.write_arrays([values], conn, table, index=index)
+    assert len(responses) == 2
+    assert all(r.is_closed for r in responses)
+    uploaded = []
+    for response in responses:
+        request = response.request
+        assert request.url.path == "/api/v2/rows"
+        assert request.headers["Content-Type"] == "application/vnd.apache.arrow.stream"
+        assert len(request.content) <= 1024
+        uploaded.extend(pa.ipc.open_stream(request.content).read_all()["n"].to_pylist())
+    assert 0 < len(uploaded) < len(index)
+    timestamps, columns = qdbnp.read_arrays(
+        native_connection, [native_connection.table(table_name)]
+    )
+    np.testing.assert_array_equal(timestamps, index[: len(uploaded)])
+    assert columns["n"].tolist() == uploaded == list(range(len(uploaded)))
+    monkeypatch.setattr(rest, "_max_rows_body_bytes", 1)
+    with pytest.raises(quasardb.InvalidArgumentError, match="single row"):
+        qdbnp.write_arrays([values[:1]], conn, table, index=index[:1])
+    assert len(responses) == 2
+
+
 def test_rest_ipc_preserves_explicit_validity():
     index = np.arange(2).astype("datetime64[ns]")
     schema = pa.schema(

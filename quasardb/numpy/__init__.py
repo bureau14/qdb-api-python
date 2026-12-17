@@ -32,6 +32,7 @@ import logging
 import time
 import warnings
 from typing import (
+    TYPE_CHECKING,
     Any,
     AsyncGenerator,
     Dict,
@@ -57,10 +58,16 @@ from quasardb.typing import (
     RangeSet,
 )
 
+if TYPE_CHECKING:
+    from quasardb.rest import RestTable, RestWriter
+
 logger = logging.getLogger("quasardb.numpy")
 
 
 TableLike = Union[str, Table]
+WriteTable = Union[Table, "RestTable"]
+WriteTableLike = Union[TableLike, "RestTable"]
+WriteWriter = Union[Writer, "RestWriter"]
 IndexedMaskedArrays = Tuple[NDArrayTime, Dict[str, MaskedArrayAny]]
 
 
@@ -761,8 +768,8 @@ def stream_arrays(
 
 def write_arrays(
     data: Any,
-    cluster: quasardb.Cluster,
-    table: Optional[Union[str, Table]] = None,
+    cluster: ClusterConnection,
+    table: Optional[WriteTableLike] = None,
     *,
     dtype: Optional[
         Union[DType, Dict[str, Optional[DType]], List[Optional[DType]]]
@@ -777,14 +784,18 @@ def write_arrays(
     deduplicate: Union[bool, str, List[str]] = False,
     deduplication_mode: str = "drop",
     infer_types: bool = True,
-    writer: Optional[Writer] = None,
+    writer: Optional[WriteWriter] = None,
     write_through: bool = True,
     retries: Union[int, quasardb.RetryOptions] = 3,
     # We accept additional kwargs that will be passed through the writer.push() methods
     **kwargs: Any,
-) -> List[Table]:
+) -> List[WriteTable]:
     """
     Write multiple aligned numpy arrays to a table.
+
+    Each REST row must fit in a 64 MiB request including Arrow IPC framing.
+    A REST write can span multiple requests. If a later request fails, earlier
+    rows may already be stored.
 
     Parameters:
     -----------
@@ -802,10 +813,10 @@ def write_arrays(
       In all cases, all numpy arrays are expected to be of exactly the same length as the
       index.
 
-    cluster: quasardb.Cluster
+    cluster: quasardb.Cluster or quasardb.RestCluster
       Active connection to the QuasarDB cluster
 
-    table: quasardb.Table or str
+    table: quasardb.Table, RestTable or str
       Either a string or a reference to a QuasarDB Timeseries table object.
       For example, 'my_table' or cluster.table('my_table') are both valid values.
 
@@ -847,10 +858,10 @@ def write_arrays(
       we recommend setting this to False.
 
     push_mode: optional quasardb.WriterPushMode
-      The mode used for inserting data. Can be either a string or a `WriterPushMode` enumeration item.
+      The mode used for inserting data. Must be a `WriterPushMode` enumeration item.
       Available options:
       * `Truncate`: Truncate (also referred to as upsert) the data in-place. Will detect time range
-        to truncate from the time range inside the dataframe.
+        to truncate from the time range inside the dataframe. Available on native connections only.
       * `Async`: Uses asynchronous insertion API where commits are buffered server-side and
         acknowledged before they are written to disk. If you insert to the same table from
         multiple processes, setting this to True may improve performance.
@@ -863,12 +874,12 @@ def write_arrays(
     truncate: optional bool
       **DEPRECATED** - Use `push_mode=WriterPushMode.Truncate` instead.
       Truncate (also referred to as upsert) the data in-place. Will detect time range to truncate
-      from the time range inside the dataframe.
+      from the time range inside the dataframe. Available on native connections only.
 
       Defaults to False.
 
     truncate_range: optional tuple
-      Time range to truncate from the time range inside the dataframe.
+      Time range to truncate from the time range inside the dataframe. Available on native connections only.
 
     _async: optional bool
       **DEPRECATED** - Use `push_mode=WriterPushMode.Async` instead.
@@ -886,26 +897,35 @@ def write_arrays(
       Defaults to False.
 
     write_through: optional bool
-      If True, data is not cached after write.
-      By default is False, in which case caching is left at the discretion of the server.
+      On native connections, True (the default) bypasses caching after the
+      write and False leaves caching to the server. REST accepts True without
+      sending a cache setting and raises InvalidArgumentError for False.
 
-    writer: optional quasardb.Writer
-      Allows you to explicitly provide a Writer to use, which is expected to be
-      initialized with the `table`.
+    writer: optional quasardb.Writer or RestWriter
+      Supply a writer obtained from `cluster.writer()` on the same connection.
 
       Reuse of the Writer allows for some performance improvements.
 
     retries: optional int or quasardb.RetryOptions
-      Number of times to retry in case of a push failure. This is useful in case of async
-      pipeline failures, or when doing transactional inserts that may occasionally cause
-      transaction conflicts.
+      Number of times the native writer retries when the async pipeline is full
+      or the server asks it to try again, for example after a transaction conflict.
 
       Retries with exponential backoff, starts at 3 seconds, and doubles every retry attempt.
 
       Alternatively, a quasardb.RetryOptions object can be passed to more carefully fine-tune
       retry behavior.
+
+      REST accepts only the default.
     """
 
+    # Both transports share one preparation and submission flow.
+    #
+    # 1. Normalize the public options, including the legacy push mode flags.
+    # 2. Choose a batch container that accepts the normalized arrays.
+    # 3. Resolve each table before preparing its columns in schema order.
+    # 4. Submit the prepared batch through the writer for this connection.
+
+    # 1. Normalize public options.
     if table:
         logger.debug("table explicitly provided, assuming single-table write")
         data = [(table, data)]
@@ -953,18 +973,25 @@ def write_arrays(
     if not push_mode:
         push_mode = quasardb.WriterPushMode.Transactional
 
-    # Create batch column info from dataframe
+    # 2. Choose a batch container.
     if writer is None:
         writer = cluster.writer()
 
-    ret: List[Table] = []
-    n_rows = 0
-    push_data = quasardb.WriterData()
+    native_writer = isinstance(writer, Writer)
+    if native_writer:
+        push_data = quasardb.WriterData()
+    else:
+        from quasardb.rest import RestWriterData
 
+        push_data = RestWriterData()
+
+    ret: List[WriteTable] = []
+    n_rows = 0
+
+    # 3. Prepare the columns in schema order.
     for table_, data_ in data:
         # Acquire reference to table_ if string is provided
-        if isinstance(table_, str):
-            table_ = table_cache.lookup(table_, cluster)
+        table_ = table_cache.resolve(table_, cluster)
 
         cinfos = [(x.name, x.type) for x in table_.list_columns()]
         dtype_ = _coerce_dtype(dtype, cinfos)
@@ -1023,20 +1050,16 @@ def write_arrays(
         n_rows += len(index_)
         ret.append(table_)
 
-    retries = _coerce_retries(retries)
-
-    # By default, we push all additional kwargs to the writer.push() function. This allows transparent propagation
-    # arguments.
-    #
-    # The initial use case was that so we can add additional parameters for test mocks, e.g. `mock_failures` so that
-    # we can validate the retry functionality.
+    # 4. Submit the prepared batch.
+    # Forward extra kwargs to writer.push so callers can pass writer-specific
+    # options such as mock_failures when testing native retry behavior.
     push_kwargs = kwargs
     push_kwargs["deduplicate"] = deduplicate
     push_kwargs["deduplication_mode"] = deduplication_mode
-    push_kwargs["write_through"] = write_through
-    push_kwargs["retries"] = retries
     push_kwargs["push_mode"] = push_mode
-    if truncate_range:
+    push_kwargs["write_through"] = write_through
+    push_kwargs["retries"] = _coerce_retries(retries) if native_writer else retries
+    if truncate_range or (not native_writer and truncate_range is not None):
         push_kwargs["range"] = truncate_range
 
     logger.debug("pushing %d rows", n_rows)

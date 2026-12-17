@@ -832,12 +832,12 @@ def array_with_index_and_table(
 
 @pytest.fixture
 def arrays_with_index_and_table(
-    qdbd_connection, table_name, column_name, gen_arrays, start_date, row_count
+    native_connection, table_name, column_name, gen_arrays, start_date, row_count
 ):
     (ctype, dtype, arrays) = gen_arrays
 
     return _array_with_index_and_table(
-        qdbd_connection,
+        native_connection,
         table_name,
         column_name,
         ctype,

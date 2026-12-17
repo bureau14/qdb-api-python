@@ -65,7 +65,10 @@ def _write_single_column(
 
 
 @conftest.override_cdtypes("native")
-def test_array_read_write_native_dtypes(array_with_index_and_table, qdbd_connection):
+@conftest.override_cluster_endpoints()
+def test_array_read_write_native_dtypes(
+    array_with_index_and_table, qdbd_connection, native_connection
+):
     """
     * qdbnp.write_arrays()
     * => no conversion
@@ -75,7 +78,7 @@ def test_array_read_write_native_dtypes(array_with_index_and_table, qdbd_connect
     col = table.column_id_by_index(0)
     _write_single_column(
         qdbd_connection,
-        table,
+        qdbd_connection.table(table.get_name()),
         col,
         data,
         index,
@@ -83,14 +86,15 @@ def test_array_read_write_native_dtypes(array_with_index_and_table, qdbd_connect
         infer_types=False,
     )
 
-    res = _read_single_column(qdbd_connection, table, col)
+    res = _read_single_column(native_connection, table, col)
 
     assert_indexed_arrays_equal((index, data), res)
 
 
 @conftest.override_cdtypes("inferrable")
+@conftest.override_cluster_endpoints()
 def test_array_read_write_inferrable_dtypes(
-    array_with_index_and_table, qdbd_connection
+    array_with_index_and_table, qdbd_connection, native_connection
 ):
     """
     * qdbnp.write_arrays()
@@ -99,9 +103,11 @@ def test_array_read_write_inferrable_dtypes(
     (ctype, dtype, data, index, table) = array_with_index_and_table
 
     col = table.column_id_by_index(0)
-    _write_single_column(qdbd_connection, table, col, data, index, infer_types=True)
+    _write_single_column(
+        qdbd_connection, table.get_name(), col, data, index, infer_types=True
+    )
 
-    res = _read_single_column(qdbd_connection, table, col)
+    res = _read_single_column(native_connection, table, col)
     assert_indexed_arrays_equal((index, data), res)
 
 
@@ -243,9 +249,26 @@ def test_provide_index_as_dict_has_no_side_effects_sc16279(
 ######
 
 
+@conftest.override_cluster_endpoints()
+def test_invalid_deduplication_options(qdbd_connection, table_name):
+    table = qdbd_connection.table(table_name)
+    table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "n")])
+    index = np.array(["2026-01-01"], dtype="datetime64[ns]")
+    for options, error in (
+        ({"deduplication_mode": "unknown"}, RuntimeError),
+        ({"deduplicate": ["missing"]}, RuntimeError),
+        ({"deduplicate": 1}, TypeError),
+    ):
+        with pytest.raises(error):
+            qdbnp.write_arrays(
+                [np.array([1])], qdbd_connection, table, index=index, **options
+            )
+
+
+@conftest.override_cluster_endpoints()
 @conftest.override_sparsify("none")
 def test_arrays_deduplicate(
-    arrays_with_index_and_table, deduplication_mode, qdbd_connection
+    arrays_with_index_and_table, deduplication_mode, qdbd_connection, native_connection
 ):
     """
     * qdbnp.write_arrays()
@@ -277,7 +300,7 @@ def test_arrays_deduplicate(
     # data from step 2 and 4 should be identical, as the write in step 3 should
     # drop all duplicates
 
-    def _do_write_read(xs):
+    def _do_write_read(xs, deduplicate="$timestamp"):
         """
         Utility function that makes it easier to insert data for this test, as they will all use
         the same column/table/index/etc.
@@ -285,14 +308,14 @@ def test_arrays_deduplicate(
         qdbnp.write_arrays(
             [xs],
             qdbd_connection,
-            table,
-            deduplicate="$timestamp",
+            qdbd_connection.table(table.get_name()),
+            deduplicate=deduplicate,
             deduplication_mode=deduplication_mode,
             index=index,
             dtype=dtype,
             infer_types=False,
         )
-        return _read_single_column(qdbd_connection, table, col)
+        return _read_single_column(native_connection, table, col)
 
     res1 = _do_write_read(data1)
     assert_indexed_arrays_equal((index, data1), res1)
@@ -310,6 +333,14 @@ def test_arrays_deduplicate(
         # If we drop when deduplicating, and only deduplicate on $timestamp, then we expect
         # all new data to be dropped, because the entire index (i.e. all $timestamp) conflicts.
         assert_indexed_arrays_equal((index, data1), res3)
+
+        # Full-row deduplication keeps both values when only the timestamps match.
+        full_index, full_values = _do_write_read(data2, deduplicate=True)
+        changed = np.asarray(data1 != data2)
+        np.testing.assert_array_equal(full_index, np.repeat(index, 1 + changed))
+        np.testing.assert_array_equal(
+            np.sort(full_values), np.sort(np.concatenate([data1, data2[changed]]))
+        )
 
     else:
         assert deduplication_mode == "upsert"
