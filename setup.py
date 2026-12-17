@@ -18,7 +18,7 @@ from setuptools.command.install import install
 # NOTE: Import distutils after setuptools.
 from wheel.bdist_wheel import bdist_wheel as old_bdist_wheel
 
-qdb_version = "3.14.4.dev0"
+qdb_version = "3.14.4"
 
 # package_modules are our 'extra' files. When linking the shared C API, our cmake
 # configuration copies QDB_API_LIB into our source directory, and by adding this to
