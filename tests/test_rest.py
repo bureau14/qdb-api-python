@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pytest
 import conftest
@@ -654,6 +655,51 @@ def test_rest_deduplication_rejects_comma_in_column_name(rest_connection, table_
             index=np.array(["2026-01-01"], dtype="datetime64[ns]"),
             deduplicate=True,
         )
+
+
+@conftest.override_cluster_endpoints(transports=("rest-http",), security=("secure",))
+def test_rest_multitable_schema_cache_and_refresh(
+    rest_connection, native_connection, table_name, cluster_settings
+):
+    conn = rest_connection
+    responses = []
+    conn._client.event_hooks["response"].append(responses.append)
+    index = np.array(["2026-01-01T00:00:00.000000123"], dtype="datetime64[ns]")
+    df = pd.DataFrame({"n": [1]}, index=index)
+    names = [table_name, table_name + "_other"]
+    with quasardb.Cluster(**cluster_settings) as other:
+        foreign = other.table(names[1])
+    # The second handle outlives its connection. Both schemas must come from conn.
+    handles = qdbpd.write_dataframes({table_name: df, foreign: df}, conn, create=True)
+    assert [t.get_name() for t in handles] == names
+    for table in handles:
+        table.list_columns()[0].name = "changed"
+        assert table.list_columns()[0].name == "n"
+    # Pandas, NumPy and the writer share one schema lookup per destination.
+    assert sum(r.request.method == "GET" for r in responses) == 2
+    timestamps, columns = qdbnp.read_arrays(
+        native_connection, [native_connection.table(names[1])]
+    )
+    np.testing.assert_array_equal(timestamps, index)
+    assert columns["n"].tolist() == [1]
+
+    responses.clear()
+    conn._tokens["access_token"] = "expired"
+    qdbnp.write_arrays(
+        [np.array([2])], conn, handles[0], index=index + np.timedelta64(1, "s")
+    )
+    assert [r.request.url.path.split("/")[-1] for r in responses] == [
+        "rows",
+        "refresh",
+        "rows",
+    ]
+    assert responses[0].status_code == 401
+    assert all(r.is_closed for r in responses)
+    # A 401 must result in exactly one accepted submission.
+    _, columns = qdbnp.read_arrays(
+        native_connection, [native_connection.table(table_name)]
+    )
+    assert columns["n"].tolist() == [1, 2]
 
 
 @conftest.override_cluster_endpoints(transports=("rest-https",), security=("secure",))
