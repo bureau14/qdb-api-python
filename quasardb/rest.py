@@ -998,10 +998,14 @@ def _row_bodies(
     """Yield IPC bodies in row order, raising if a single row exceeds the cap."""
     # Recursive bisection keeps each half contiguous and visits the earlier
     # half first. Every emitted body must pass its own complete IPC size check.
-    body = _serialize_rows(name, index, columns, schema)
-    if body is not None:
-        yield body
-        return
+    # Arrow copies each string or blob, even when rows share one object.
+    # Split large payloads before allocating those buffers. For a single row,
+    # only the encoded size can tell us whether it fits.
+    if len(index) == 1 or _payload_fits(columns):
+        body = _serialize_rows(name, index, columns, schema)
+        if body is not None:
+            yield body
+            return
     if len(index) == 1:
         raise InvalidArgumentError("A single row exceeds the REST request body limit")
 
@@ -1010,6 +1014,30 @@ def _row_bodies(
         yield from _row_bodies(
             name, index[rows], [column[rows] for column in columns], schema
         )
+
+
+def _payload_fits(columns: List[MaskedArrayAny]) -> bool:
+    """Estimate variable-length payload bytes before Arrow conversion."""
+    # Scanning every string roughly doubled write time for 100k short strings.
+    # NumPy's fixed-width storage bounds the payload without visiting each row.
+    # Object arrays count only pointers, so inspect their unmasked values.
+    remaining = _max_rows_body_bytes
+    for column in columns:
+        if column.dtype.kind in "SU":
+            # NumPy reserves four bytes per Unicode code point, enough for UTF-8.
+            remaining -= column.nbytes
+        elif column.dtype.kind == "O":
+            # With inference disabled, Arrow accepts both text and buffers as blobs.
+            for value in column.compressed():
+                if isinstance(value, (bytes, bytearray)):
+                    remaining -= len(value)
+                elif isinstance(value, str):
+                    remaining -= 4 * len(value)
+                elif isinstance(value, memoryview):
+                    remaining -= value.nbytes
+                if remaining < 0:
+                    return False
+    return remaining >= 0
 
 
 def _serialize_rows(

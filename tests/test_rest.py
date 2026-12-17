@@ -849,3 +849,24 @@ def test_rest_writer_submits_before_next_schema_lookup(
     )
     np.testing.assert_array_equal(timestamps, index)
     assert columns["n"].tolist() == [42]
+
+
+def test_rest_writer_checks_single_text_row_against_encoded_size(monkeypatch):
+    cap = 4096
+    monkeypatch.setattr(rest, "_max_rows_body_bytes", cap)
+    schema = pa.schema(
+        [
+            ("$table", pa.string()),
+            ("$timestamp", pa.timestamp("ns")),
+            ("text", pa.string()),
+        ]
+    )
+    index = np.arange(1).astype("datetime64[ns]")
+
+    # The four-byte estimate exceeds the cap, but this character takes two bytes.
+    value = "é" * 1100
+    (body,) = rest._row_bodies("t", index, [np.ma.array([value])], schema)
+    assert pa.ipc.open_stream(body).read_all()["text"].to_pylist() == [value]
+
+    with pytest.raises(quasardb.InvalidArgumentError, match="A single row exceeds"):
+        list(rest._row_bodies("t", index, [np.ma.array([value * 2])], schema))
