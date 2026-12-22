@@ -564,6 +564,11 @@ def test_qdbpd_query_all_value_types(
     )
     pd.testing.assert_frame_equal(adapter_query(qdbpd, query), expected)
 
+    if isinstance(qdbd_connection, quasardb.RestCluster):
+        # Use the native pandas conversion as an independent reference for REST.
+        native_frame = qdbpd.query(native_connection, query)
+        pd.testing.assert_frame_equal(streamed, native_frame, check_exact=True)
+
 
 # Contract: the default index is a running 0..n-1 named "$index" that
 # continues across batches.

@@ -141,7 +141,12 @@ extend_module(quasardb)
 
 
 class Cluster(quasardb.Cluster):
-    """Connect through REST for HTTP(S) URIs or through the native client."""
+    """Connect through REST for HTTP(S) URIs or through the native client.
+
+    REST connections accept but ignore ``cluster_public_key``,
+    ``cluster_public_key_file``, ``do_version_check``, ``compression_mode`` and
+    ``client_max_parallelism`` for compatibility with the native client.
+    """
 
     def __new__(cls, *args, **kwargs):
         if cls is Cluster:

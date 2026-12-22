@@ -245,7 +245,12 @@ def _validate_batch_size(batch_size: int) -> None:
 
 
 class RestCluster(_RestConnection):
-    """Synchronous connection to a QuasarDB cluster through the REST API."""
+    """Synchronous connection to a QuasarDB cluster through the REST API.
+
+    REST connections accept but ignore ``cluster_public_key``,
+    ``cluster_public_key_file``, ``do_version_check``, ``compression_mode`` and
+    ``client_max_parallelism`` for compatibility with the native client.
+    """
 
     def _initialize(self) -> None:
         """Open the blocking client and close it if authentication fails."""
@@ -360,7 +365,12 @@ class RestCluster(_RestConnection):
 
 
 class AsyncRestCluster(_RestConnection):
-    """Asynchronous connection to a QuasarDB cluster through the REST API."""
+    """Asynchronous connection to a QuasarDB cluster through the REST API.
+
+    REST connections accept but ignore ``cluster_public_key``,
+    ``cluster_public_key_file``, ``do_version_check``, ``compression_mode`` and
+    ``client_max_parallelism`` for compatibility with the native client.
+    """
 
     def _initialize(self) -> None:
         """Defer client creation until context entry."""
