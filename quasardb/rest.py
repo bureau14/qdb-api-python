@@ -11,7 +11,16 @@ import struct
 import threading
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager
-from typing import Any, AsyncGenerator, AsyncIterator, Dict, Iterator, Optional, Tuple
+from typing import (
+    Any,
+    AsyncGenerator,
+    AsyncIterator,
+    Dict,
+    Generator,
+    Iterator,
+    Optional,
+    Tuple,
+)
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -111,8 +120,100 @@ def _parse_tokens(response: httpx.Response) -> Dict[str, str]:
     return {"access_token": access, "refresh_token": renewal}
 
 
+class _QueryAuth(httpx.Auth):
+    """Retry a query once after a 401. A network error can follow a successful write."""
+
+    def __init__(self, credentials: Dict[str, str]) -> None:
+        self.credentials = credentials
+        self.tokens: Dict[str, str] = {}
+
+    def authorize(self, request: httpx.Request) -> Dict[str, str]:
+        """Return the exact token pair this request can have rejected."""
+        tokens = self.tokens
+        request.headers["Authorization"] = "Bearer " + tokens["access_token"]
+        return tokens
+
+
+class _SyncQueryAuth(_QueryAuth):
+    def __init__(self, client: httpx.Client, credentials: Dict[str, str]) -> None:
+        super().__init__(credentials)
+        self.client = client
+        self.lock = threading.Lock()
+
+    def login(self) -> None:
+        self.tokens = _parse_tokens(
+            self.client.post("auth/login", json=self.credentials)
+        )
+
+    def sync_auth_flow(
+        self, request: httpx.Request
+    ) -> Generator[httpx.Request, httpx.Response, None]:
+        tokens = self.authorize(request)
+        response = yield request
+        if response.status_code != 401:
+            return
+
+        # Release the connection before waiting. The caller holding the lock
+        # may need the same pool slot to refresh the token.
+        response.read()
+        with self.lock:
+            # Another rejected query may already have replaced this pair.
+            if tokens is self.tokens:
+                refresh = self.client.build_request(
+                    "POST",
+                    "auth/refresh",
+                    json={"refresh_token": tokens["refresh_token"]},
+                )
+                response = self.client.send(refresh)
+                if response.status_code == 401:
+                    self.login()
+                else:
+                    self.tokens = _parse_tokens(response)
+
+        self.authorize(request)
+        yield request
+
+
+class _AsyncQueryAuth(_QueryAuth):
+    def __init__(self, client: httpx.AsyncClient, credentials: Dict[str, str]) -> None:
+        super().__init__(credentials)
+        self.client = client
+        self.lock = asyncio.Lock()
+
+    async def login(self) -> None:
+        self.tokens = _parse_tokens(
+            await self.client.post("auth/login", json=self.credentials)
+        )
+
+    async def async_auth_flow(
+        self, request: httpx.Request
+    ) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        tokens = self.authorize(request)
+        response = yield request
+        if response.status_code != 401:
+            return
+
+        # Release the connection before waiting for a refresh on the same pool.
+        await response.aread()
+        async with self.lock:
+            if tokens is self.tokens:
+                refresh = self.client.build_request(
+                    "POST",
+                    "auth/refresh",
+                    json={"refresh_token": tokens["refresh_token"]},
+                )
+                response = await self.client.send(refresh)
+                if response.status_code == 401:
+                    await self.login()
+                else:
+                    self.tokens = _parse_tokens(response)
+
+        self.authorize(request)
+        yield request
+
+
 class _RestConnection:
-    """Share HTTP client settings, authentication and request construction
+    """Share HTTP client settings and request construction
     between the synchronous and asynchronous REST clients.
     """
 
@@ -145,35 +246,10 @@ class _RestConnection:
             ),
             headers={"Accept-Encoding": "identity"},
         )
-        self._tokens: Dict[str, str] = {}
 
     def uri(self) -> str:
         """Return the configured URI throughout the connection lifetime."""
         return self._uri
-
-    def _auth_request(
-        self, rejected: Optional[Dict[str, str]] = None
-    ) -> Tuple[Optional[str], Optional[Dict[str, str]]]:
-        """Select login, refresh, or no request if another caller already refreshed."""
-        if rejected is None:
-            return "auth/login", self._credentials
-
-        # Two requests can send the same token before either takes the lock.
-        # If another caller already replaced the rejected pair, retry with
-        # the current tokens instead of refreshing a second time.
-        if rejected is not self._tokens:
-            return None, None
-        return "auth/refresh", {"refresh_token": rejected["refresh_token"]}
-
-    def _accept_auth_response(
-        self, endpoint: str, response: httpx.Response
-    ) -> Tuple[Optional[str], Optional[Dict[str, str]]]:
-        """Request login after a rejected refresh or install the new token pair."""
-        if endpoint == "auth/refresh" and response.status_code == 401:
-            return self._auth_request()
-
-        self._tokens = _parse_tokens(response)
-        return None, None
 
     def _require_open(self) -> None:
         """Check that the caller can send requests on this connection."""
@@ -191,17 +267,6 @@ class _RestConnection:
             "content": query.encode("utf-8"),
             "headers": {"Content-Type": "text/plain", "Accept": _arrow_stream},
         }
-
-    def _authorize_request(self, request: Dict[str, Any]) -> Dict[str, str]:
-        """Set the bearer header and return the token pair this attempt can reject."""
-        tokens = self._tokens
-        request["headers"]["Authorization"] = "Bearer " + tokens["access_token"]
-        return tokens
-
-
-def _can_retry_request(response: httpx.Response, *, attempt: int) -> bool:
-    # An interrupted request may already have taken effect. Only a 401 is replayed.
-    return response.status_code == 401 and attempt == 0
 
 
 def _error_detail(body: bytes) -> Optional[str]:
@@ -268,10 +333,10 @@ class RestCluster(_RestConnection):
             enable_encryption=enable_encryption,
             verify=verify,
         )
-        self._auth_lock = threading.Lock()
         self._client = httpx.Client(**self._client_options)
+        self._auth = _SyncQueryAuth(self._client, self._credentials)
         try:
-            self._authenticate()
+            self._auth.login()
         except BaseException:
             self.close()
             raise
@@ -286,35 +351,12 @@ class RestCluster(_RestConnection):
         if not self.is_open():
             raise InvalidHandleError("REST connection is closed")
 
-    def _authenticate(self, rejected: Optional[Dict[str, str]] = None) -> None:
-        """Log in or refresh the rejected token pair if it is still current."""
-        endpoint, payload = self._auth_request(rejected)
-        while endpoint is not None:
-            response = self._client.post(endpoint, json=payload)
-            endpoint, payload = self._accept_auth_response(endpoint, response)
-
-    @contextmanager
-    def _request(self, request: Dict[str, Any]) -> Iterator[httpx.Response]:
-        """Yield the final open response for the caller to check and consume.
-
-        Close the first 401 before refreshing. Each attempt sets its own
-        authorization header. Exit closes the response on every path.
-        """
-        for attempt in range(2):
-            tokens = self._authorize_request(request)
-            with self._client.stream(**request) as response:
-                if not _can_retry_request(response, attempt=attempt):
-                    yield response
-                    return
-            with self._auth_lock:
-                self._authenticate(rejected=tokens)
-
     def close(self) -> None:
         """Clear credentials and close the HTTP client. Repeated calls have no effect."""
         if self._client.is_closed:
             return
         self._credentials.clear()
-        self._tokens = {}
+        self._auth.tokens = {}
         self._client.close()
         logger.debug("REST connection closed")
 
@@ -370,7 +412,8 @@ class RestCluster(_RestConnection):
         ...     for batch in batches:
         ...         process(batch["price"])
         """
-        with self._request(self._query_request(query, batch_size)) as response:
+        request = self._query_request(query, batch_size)
+        with self._client.stream(**request, auth=self._auth) as response:
             if response.status_code != 200:
                 try:
                     body = response.read()
@@ -434,9 +477,9 @@ class AsyncRestCluster(_RestConnection):
             raise InvalidHandleError("AsyncRestCluster can only be entered once")
         self._loop = asyncio.get_running_loop()
         try:
-            self._auth_lock = asyncio.Lock()
             self._client = httpx.AsyncClient(**self._client_options)
-            await self._authenticate()
+            self._auth = _AsyncQueryAuth(self._client, self._credentials)
+            await self._auth.login()
         except BaseException:
             await self._close()
             raise
@@ -461,8 +504,8 @@ class AsyncRestCluster(_RestConnection):
         """Clear credentials and release the client, including after a failed login."""
         self._open = False
         self._credentials.clear()
-        self._tokens = {}
         if self._client is not None:
+            self._auth.tokens = {}
             await self._client.aclose()
 
     def _require_open(self) -> None:
@@ -470,31 +513,6 @@ class AsyncRestCluster(_RestConnection):
         self._require_owner()
         if not self.is_open():
             raise InvalidHandleError("REST connection is not open")
-
-    async def _authenticate(self, rejected: Optional[Dict[str, str]] = None) -> None:
-        """Log in or refresh the rejected token pair if it is still current."""
-        assert self._client is not None
-        endpoint, payload = self._auth_request(rejected)
-        while endpoint is not None:
-            response = await self._client.post(endpoint, json=payload)
-            endpoint, payload = self._accept_auth_response(endpoint, response)
-
-    @asynccontextmanager
-    async def _request(self, request: Dict[str, Any]) -> AsyncIterator[httpx.Response]:
-        """Yield the final open response for the caller to check and consume.
-
-        Close the first 401 before refreshing. Each attempt sets its own
-        authorization header. Exit closes the response on every path.
-        """
-        assert self._client is not None
-        for attempt in range(2):
-            tokens = self._authorize_request(request)
-            async with self._client.stream(**request) as response:
-                if not _can_retry_request(response, attempt=attempt):
-                    yield response
-                    return
-            async with self._auth_lock:
-                await self._authenticate(rejected=tokens)
 
     @asynccontextmanager
     async def stream_query_async(
@@ -541,7 +559,9 @@ class AsyncRestCluster(_RestConnection):
         ...     async for batch in batches:
         ...         process(batch["price"])
         """
-        async with self._request(self._query_request(query, batch_size)) as response:
+        request = self._query_request(query, batch_size)
+        assert self._client is not None
+        async with self._client.stream(**request, auth=self._auth) as response:
             if response.status_code != 200:
                 try:
                     body = await response.aread()
