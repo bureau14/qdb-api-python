@@ -43,7 +43,6 @@ from typing import (
     Tuple,
     Type,
     Union,
-    cast,
 )
 
 import quasardb
@@ -1213,33 +1212,47 @@ def stream_query(
             offset += n
 
 
+_QueryBatch = Tuple[NDArrayAny, Dict[str, MaskedArrayAny]]
+
+
+def _copy_read_only_arrays(
+    batch: Tuple[NDArrayAny, Union[Dict[str, MaskedArrayAny], List[MaskedArrayAny]]]
+) -> _QueryBatch:
+    # A single REST column or index can keep the entire Arrow batch alive.
+    # Copy its read-only views on arrival so we can free each column's inputs
+    # as soon as we concatenate it. Native arrays and generated indexes are
+    # writable and already independent, so they pass through without a copy.
+    index, columns = batch
+    assert isinstance(columns, dict)
+    for name, values in columns.items():
+        if not values.flags.writeable:
+            columns[name] = values.copy()
+    if not index.flags.writeable:
+        index = index.copy()
+    return index, columns
+
+
 def _concat_query_batches(
-    batches: Iterable[
-        Tuple[NDArrayAny, Union[Dict[str, MaskedArrayAny], List[MaskedArrayAny]]]
-    ],
-    dict: bool,
+    batches: List[_QueryBatch], as_dict: bool
 ) -> Tuple[NDArrayAny, Union[Dict[str, MaskedArrayAny], List[MaskedArrayAny]]]:
-    xs = list(batches)
+    if not batches:
+        # A zero-row C result carries no schema. Preserve the legacy shape.
+        return np.array([], np.dtype("datetime64[ns]")), {} if as_dict else []
 
-    if len(xs) == 0:
-        # Preserves the legacy empty-result shape; column names are
-        # unavailable because a zero-row C result carries no schema.
-        return (np.array([], np.dtype("datetime64[ns]")), {} if dict else [])
+    if len(batches) == 1:
+        index, columns = batches[0]
+    else:
+        index = np.concatenate([rows for rows, _ in batches])
+        parts = [columns for _, columns in batches]
+        batches.clear()
+        # The stream fixes column order across batches. Pop each column's
+        # inputs so they are freed before we allocate the next output.
+        columns = {
+            name: _concat_masked([batch.pop(name) for batch in parts])
+            for name in list(parts[0])
+        }
 
-    if len(xs) == 1:
-        return xs[0]
-
-    idx = np.concatenate([x[0] for x in xs])
-
-    # Keys and positions are identical across batches because the stream
-    # schema is fixed when the stream is opened. The casts narrow the
-    # dict-or-list union for mypy; the `dict` flag decides which member it is.
-    if dict:
-        ds = [cast(Dict[str, MaskedArrayAny], x[1]) for x in xs]
-        return idx, {k: _concat_masked([d.pop(k) for d in ds]) for k in list(ds[0])}
-
-    ls = [cast(List[MaskedArrayAny], x[1]) for x in xs]
-    return idx, [_concat_masked(list(cols)) for cols in zip(*ls)]
+    return index, columns if as_dict else list(columns.values())
 
 
 async def stream_query_async(
@@ -1356,8 +1369,9 @@ async def query_async(
       Defaults to False.
 
     """
-    stream = stream_query_async(cluster, query, index=index, dict=dict)
-    return _concat_query_batches([batch async for batch in stream], dict)
+    stream = stream_query_async(cluster, query, index=index, dict=True)
+    batches = [_copy_read_only_arrays(batch) async for batch in stream]
+    return _concat_query_batches(batches, as_dict=dict)
 
 
 def query(
@@ -1397,6 +1411,6 @@ def query(
 
     """
 
-    batches = stream_query(cluster, query, index=index, dict=dict)
-
-    return _concat_query_batches(batches, dict)
+    stream = stream_query(cluster, query, index=index, dict=True)
+    batches = [_copy_read_only_arrays(batch) for batch in stream]
+    return _concat_query_batches(batches, as_dict=dict)
