@@ -728,8 +728,6 @@ def _stream_batches(response: httpx.Response) -> Iterator[Dict[str, MaskedArrayA
     with contextlib.closing(_ArrowDecoder()) as decoder:
         # Sync shell, same decoder.
         for chunk in response.iter_raw():
-            if decoder.done:
-                continue
             for batch in decoder.feed(chunk):
                 yield _batch_to_masked_arrays(batch)
             if decoder.done and not _has_http_body_framing(response):
@@ -746,8 +744,6 @@ async def _stream_batches_async(
         # body would keep the caller waiting for the last byte and buffer the
         # entire result in memory.
         async for chunk in response.aiter_raw():
-            if decoder.done:
-                continue
             for batch in decoder.feed(chunk):
                 yield _batch_to_masked_arrays(batch)
             if decoder.done and not _has_http_body_framing(response):
