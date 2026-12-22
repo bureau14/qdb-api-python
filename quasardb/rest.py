@@ -607,12 +607,9 @@ def _masked_array(array: pa.Array) -> MaskedArrayAny:
         )
     elif dtype in (pa.string(), pa.large_string(), pa.binary(), pa.large_binary()):
         is_text = dtype in (pa.string(), pa.large_string())
-        # Arrow materializes Python strings or bytes in an object array. Fill
-        # its null slots before converting text so None cannot become "None".
         data = array.to_numpy(zero_copy_only=False, writable=True)
+        # The mask distinguishes nulls from empty strings and blobs.
         data[mask] = "" if is_text else b""
-        if is_text:
-            data = data.astype("U")
     elif pa.types.is_null(dtype):
         # An untyped NULL expression has no physical dtype. Use the native fallback.
         data = np.zeros(len(array), dtype="float64")

@@ -74,7 +74,12 @@ def test_stream_query_equals_query_numpy(
     assert len(batches) > 1
     streamed = _concat_column(batches, column_name)
 
-    assert streamed.dtype.kind == expected[column_name].dtype.kind
+    # Native decodes directly into fixed-width Unicode arrays. REST keeps
+    # PyArrow's Python strings to avoid padding every row to the longest value.
+    expected_kind = expected[column_name].dtype.kind
+    if expected_kind == "U" and isinstance(qdbd_connection, quasardb.RestCluster):
+        expected_kind = "O"
+    assert streamed.dtype.kind == expected_kind
     assert_ma_equal(streamed, expected[column_name])
 
 
@@ -556,8 +561,6 @@ def test_qdbpd_query_all_value_types(
     assert len(batches) > 1
     assert all(0 < len(frame) <= batch_size for frame in batches)
     streamed = pd.concat(batches)
-    # String-like columns may differ in exact `U<n>` width across code paths;
-    # only the dtype kind is contractual.
     assert streamed[column_name].dtype.kind == expected[column_name].dtype.kind
     np.testing.assert_array_equal(
         streamed[column_name].to_numpy(), expected[column_name].to_numpy()
