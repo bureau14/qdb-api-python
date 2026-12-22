@@ -378,6 +378,7 @@ class AsyncRestCluster(_RestConnection):
 
     def _initialize(self) -> None:
         """Defer client creation until context entry."""
+        self._client: Optional[httpx.AsyncClient] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._open = False
 
@@ -423,7 +424,7 @@ class AsyncRestCluster(_RestConnection):
         self._open = False
         self._credentials.clear()
         self._tokens = {}
-        if hasattr(self, "_client"):
+        if self._client is not None:
             await self._client.aclose()
 
     def _require_open(self) -> None:
@@ -434,6 +435,7 @@ class AsyncRestCluster(_RestConnection):
 
     async def _authenticate(self, rejected: Optional[Dict[str, str]] = None) -> None:
         """Log in or refresh the rejected token pair if it is still current."""
+        assert self._client is not None
         endpoint, payload = self._auth_request(rejected)
         while endpoint is not None:
             response = await self._client.post(endpoint, json=payload)
@@ -446,6 +448,7 @@ class AsyncRestCluster(_RestConnection):
         Close the first 401 before refreshing. Each attempt sets its own
         authorization header. Exit closes the response on every path.
         """
+        assert self._client is not None
         for attempt in range(2):
             tokens = self._authorize_request(request)
             async with self._client.stream(**request) as response:
