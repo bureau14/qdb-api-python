@@ -1232,7 +1232,7 @@ def _concat_query_batches(
     # dict-or-list union for mypy; the `dict` flag decides which member it is.
     if dict:
         ds = [cast(Dict[str, MaskedArrayAny], x[1]) for x in xs]
-        return idx, {k: _concat_masked([d[k] for d in ds]) for k in ds[0].keys()}
+        return idx, {k: _concat_masked([d.pop(k) for d in ds]) for k in list(ds[0])}
 
     ls = [cast(List[MaskedArrayAny], x[1]) for x in xs]
     return idx, [_concat_masked(list(cols)) for cols in zip(*ls)]
