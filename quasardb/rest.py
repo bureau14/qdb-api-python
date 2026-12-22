@@ -119,18 +119,13 @@ class _RestConnection:
     def __init__(
         self,
         uri: str,
-        user_name: str = "",
-        user_private_key: str = "",
-        cluster_public_key: str = "",
+        user_name: str,
+        user_private_key: str,
         *,
-        user_security_file: str = "",
-        cluster_public_key_file: str = "",
-        timeout: datetime.timedelta = datetime.timedelta(minutes=1),
-        do_version_check: bool = False,
-        enable_encryption: bool = False,
-        compression_mode: Options.Compression = Options.Compression.Balanced,
-        client_max_parallelism: int = 0,
-        verify: bool = True,
+        user_security_file: str,
+        timeout: datetime.timedelta,
+        enable_encryption: bool,
+        verify: bool,
     ) -> None:
         base_url = _rest_base_url(uri, enable_encryption)
         seconds = timeout.total_seconds()
@@ -151,11 +146,6 @@ class _RestConnection:
             headers={"Accept-Encoding": "identity"},
         )
         self._tokens: Dict[str, str] = {}
-        self._initialize()
-
-    def _initialize(self) -> None:
-        """Set up the client according to the connection lifecycle."""
-        raise NotImplementedError
 
     def uri(self) -> str:
         """Return the configured URI throughout the connection lifetime."""
@@ -252,8 +242,32 @@ class RestCluster(_RestConnection):
     ``client_max_parallelism`` for compatibility with the native client.
     """
 
-    def _initialize(self) -> None:
+    def __init__(
+        self,
+        uri: str,
+        user_name: str = "",
+        user_private_key: str = "",
+        cluster_public_key: str = "",
+        *,
+        user_security_file: str = "",
+        cluster_public_key_file: str = "",
+        timeout: datetime.timedelta = datetime.timedelta(minutes=1),
+        do_version_check: bool = False,
+        enable_encryption: bool = False,
+        compression_mode: Options.Compression = Options.Compression.Balanced,
+        client_max_parallelism: int = 0,
+        verify: bool = True,
+    ) -> None:
         """Open the blocking client and close it if authentication fails."""
+        super().__init__(
+            uri,
+            user_name,
+            user_private_key,
+            user_security_file=user_security_file,
+            timeout=timeout,
+            enable_encryption=enable_encryption,
+            verify=verify,
+        )
         self._auth_lock = threading.Lock()
         self._client = httpx.Client(**self._client_options)
         try:
@@ -376,8 +390,32 @@ class AsyncRestCluster(_RestConnection):
     ``client_max_parallelism`` for compatibility with the native client.
     """
 
-    def _initialize(self) -> None:
+    def __init__(
+        self,
+        uri: str,
+        user_name: str = "",
+        user_private_key: str = "",
+        cluster_public_key: str = "",
+        *,
+        user_security_file: str = "",
+        cluster_public_key_file: str = "",
+        timeout: datetime.timedelta = datetime.timedelta(minutes=1),
+        do_version_check: bool = False,
+        enable_encryption: bool = False,
+        compression_mode: Options.Compression = Options.Compression.Balanced,
+        client_max_parallelism: int = 0,
+        verify: bool = True,
+    ) -> None:
         """Defer client creation until context entry."""
+        super().__init__(
+            uri,
+            user_name,
+            user_private_key,
+            user_security_file=user_security_file,
+            timeout=timeout,
+            enable_encryption=enable_encryption,
+            verify=verify,
+        )
         self._client: Optional[httpx.AsyncClient] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._open = False
