@@ -783,24 +783,12 @@ def _batch_to_masked_arrays(batch: pa.RecordBatch) -> Dict[str, MaskedArrayAny]:
     }
 
 
-def _has_http_body_framing(response: httpx.Response) -> bool:
-    # Arrow stops at its marker. Finish an explicitly framed HTTP body
-    # so HTTPX checks its terminator and can reuse the socket.
-    headers = response.headers
-    return (
-        "content-length" in headers
-        or "chunked" in headers.get("transfer-encoding", "").lower()
-    )
-
-
 def _stream_batches(response: httpx.Response) -> Iterator[Dict[str, MaskedArrayAny]]:
     with contextlib.closing(_ArrowDecoder()) as decoder:
         # Sync shell, same decoder.
         for chunk in response.iter_raw():
             for batch in decoder.feed(chunk):
                 yield _batch_to_masked_arrays(batch)
-            if decoder.done and not _has_http_body_framing(response):
-                return
         if not decoder.done:
             raise Error("Missing REST Arrow end-of-stream marker")
 
@@ -815,7 +803,5 @@ async def _stream_batches_async(
         async for chunk in response.aiter_raw():
             for batch in decoder.feed(chunk):
                 yield _batch_to_masked_arrays(batch)
-            if decoder.done and not _has_http_body_framing(response):
-                return
         if not decoder.done:
             raise Error("Missing REST Arrow end-of-stream marker")
