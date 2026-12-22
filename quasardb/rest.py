@@ -565,19 +565,11 @@ class _Inbox(io.RawIOBase):
     def readable(self) -> bool:
         return True
 
-    def read(self, size: int) -> bytes:
-        parts = []
-        while size:
-            if not self.parts:
-                # Never report EOF: PyArrow treats EOF between messages as a clean end.
-                raise EOFError("Arrow reader asked for bytes that were not framed yet")
-            part = self.parts.popleft()
-            if len(part) > size:
-                self.parts.appendleft(part[size:])
-                part = part[:size]
-            parts.append(part)
-            size -= len(part)
-        return b"".join(parts)
+    def read(self, size: int) -> memoryview:
+        # Never report EOF: PyArrow treats EOF between messages as a clean end.
+        if not self.parts or len(self.parts[0]) != size:
+            raise EOFError("Arrow reader asked for bytes that were not framed yet")
+        return self.parts.popleft()
 
 
 class _ArrowDecoder:
@@ -601,33 +593,16 @@ class _ArrowDecoder:
         self._inbox = _Inbox()
         self._reader = None
         self.done = False
-        self._pending = deque()
-        self._available = 0
-        self._metadata_size = None
         self._kind = None
-        self._body_size = 0  # bytes required for the body stage
+        self._start_field("prefix", 8)
 
     def close(self) -> None:
         if self._reader is not None:
             self._reader.close()
         self._inbox.close()
 
-    def _take(self, size: int):
-        """Remove exactly size buffered bytes and stage their views without copying."""
-        parts = []
-        self._available -= size
-        while size:
-            part = self._pending.popleft()
-            if len(part) > size:
-                self._pending.appendleft(part[size:])
-                part = part[:size]
-            parts.append(part)  # hand over without copying
-            size -= len(part)
-        self._inbox.parts.extend(parts)
-        return parts
-
     @staticmethod
-    def _message_header(metadata: bytes) -> Tuple[int, int]:
+    def _message_header(metadata: memoryview) -> Tuple[int, int]:
         """Read header_type and bodyLength from a flatbuffer-encoded Message."""
         # The root points at a FlatBuffer table. Its signed displacement points
         # back to the vtable with offsets for version, header type, header and body length.
@@ -656,58 +631,80 @@ class _ArrowDecoder:
         except (ValueError, struct.error):
             raise Error("Invalid REST Arrow message metadata") from None
 
+    def _start_field(self, stage: str, size: int) -> None:
+        try:
+            self._buffer = np.empty(size, dtype=np.uint8)
+        except (MemoryError, ValueError, OverflowError):
+            raise Error("Invalid REST Arrow {} size: {}".format(stage, size)) from None
+        self._stage = stage
+        self._offset = 0
+
+    def _read_prefix(self, prefix: memoryview) -> None:
+        """Start the metadata field or verify the explicit end marker."""
+        marker, size = struct.unpack("<ii", prefix)
+        if marker != -1 or size < 0:
+            raise Error("Invalid REST Arrow message prefix")
+
+        # PyArrow reads the two prefix words separately.
+        self._inbox.parts.extend((prefix[:4], prefix[4:]))
+        if size:
+            self._start_field("metadata", size)
+            return
+
+        # PyArrow accepts plain EOF between batches, even on an interrupted
+        # query. Only this marker establishes that the stream is complete.
+        if self._reader is None:
+            raise Error("Missing REST Arrow schema")
+        # PyArrow 12 exposes an iterable reader without __next__.
+        if next(iter(self._reader), None) is not None:
+            raise Error("Unexpected REST Arrow batch at end of stream")
+        self.done = True
+
+    def _read_message(self) -> Optional[pa.RecordBatch]:
+        """Advance PyArrow once the inbox holds a complete message."""
+        if self._reader is None:
+            if self._kind != _schema:
+                raise Error("Expected REST Arrow schema")
+            self._reader = pa.ipc.open_stream(self._inbox)
+        elif self._kind == _record_batch:
+            return self._reader.read_next_batch()
+        # Dictionary batches stay queued until PyArrow reads the next record batch.
+        elif self._kind != _dictionary:
+            raise Error("Unexpected REST Arrow message type {}".format(self._kind))
+        return None
+
     def feed(self, chunk: bytes) -> Iterator[pa.RecordBatch]:
         """Accept one chunk and yield the record batches it completed."""
-        # HTTP chunks can split any field or contain many batches.
-        # 1. Read the prefix. Require explicit EOS because PyArrow accepts
-        #    plain EOF between batches even when a query was interrupted.
-        # 2. Stage metadata and body in the inbox. Each _take moves a complete
-        #    field, so the next chunk resumes at the first incomplete field.
-        # 3. Open one reader on the schema. Advance it only at a complete
-        #    record batch or EOS so it can consume queued dictionaries.
-        if chunk:
-            self._pending.append(memoryview(chunk))
-            self._available += len(chunk)
-        while not self.done:
-            # 1. Prefix and EOS.
-            if self._metadata_size is None:
-                if self._available < 8:
-                    return
-                marker, size = struct.unpack("<ii", b"".join(self._take(8)))
-                if marker != -1 or size < 0:
-                    raise Error("Invalid REST Arrow message prefix")
-                if size == 0:
-                    if self._reader is None:
-                        raise Error("Missing REST Arrow schema")
-                    # PyArrow 12 exposes an iterable reader without __next__.
-                    if next(iter(self._reader), None) is not None:
-                        raise Error("Unexpected REST Arrow batch at end of stream")
-                    self.done = True
-                    return
-                self._metadata_size = size
-            # 2. Metadata and body.
-            if self._kind is None:
-                if self._available < self._metadata_size:
-                    return
-                metadata = b"".join(self._take(self._metadata_size))
-                self._kind, self._body_size = self._message_header(metadata)
-            if self._available < self._body_size:
+        remaining = memoryview(chunk)
+        while remaining and not self.done:
+            # HTTP chunks can split any field. Fill the same buffer across
+            # calls and let PyArrow read it directly once it is complete.
+            count = min(len(remaining), len(self._buffer) - self._offset)
+            end = self._offset + count
+            memoryview(self._buffer)[self._offset : end] = remaining[:count]
+            self._offset = end
+            remaining = remaining[count:]
+            if end < len(self._buffer):
                 return
-            self._take(self._body_size)
-            # 3. Yield before decoding any later messages in the same chunk.
-            kind = self._kind
-            self._metadata_size = self._kind = None
-            if self._reader is None:
-                if kind != _schema:
-                    raise Error("Expected REST Arrow schema")
-                self._reader = pa.ipc.open_stream(self._inbox)
-            elif kind == _record_batch:
-                batch = self._reader.read_next_batch()
-                if batch.num_rows:
-                    yield batch
-            # Dictionary batches stay queued; the next record batch reads them.
-            elif kind != _dictionary:
-                raise Error("Unexpected REST Arrow message type {}".format(kind))
+
+            self._buffer.flags.writeable = False
+            field = memoryview(self._buffer)
+            if self._stage == "prefix":
+                self._read_prefix(field)
+                continue
+
+            self._inbox.parts.append(field)
+            if self._stage == "metadata":
+                self._kind, body_size = self._message_header(field)
+                if body_size:
+                    self._start_field("body", body_size)
+                    continue
+
+            # A message with no body is complete as soon as its metadata arrives.
+            batch = self._read_message()
+            self._start_field("prefix", 8)
+            if batch is not None and batch.num_rows:
+                yield batch
 
 
 def _batch_to_masked_arrays(batch: pa.RecordBatch) -> Dict[str, MaskedArrayAny]:
