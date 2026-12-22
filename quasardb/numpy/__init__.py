@@ -1178,6 +1178,10 @@ def stream_query(
       results yield zero batches. Results with duplicate column names collapse
       to the last occurrence.
 
+      On REST connections, numeric arrays that share the Arrow batch buffer are
+      read-only. If you keep a column after processing a batch, use
+      ``values.copy()`` so the rest of the batch can be freed.
+
     Examples:
     ---------
 
@@ -1289,6 +1293,10 @@ async def stream_query_async(
       because the schema is probed once when the stream is opened. Empty
       results yield zero batches. Results with duplicate column names collapse
       to the last occurrence.
+
+      On REST connections, numeric arrays that share the Arrow batch buffer are
+      read-only. If you keep a column after processing a batch, use
+      ``values.copy()`` so the rest of the batch can be freed.
 
     Examples:
     ---------

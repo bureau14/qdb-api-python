@@ -346,6 +346,10 @@ class RestCluster(_RestConnection):
             Arrow-derived NumPy dtype. The native reader masks these sentinel
             values and uses float64 for entirely null result columns.
 
+            Numeric arrays that share the Arrow batch buffer are read-only.
+            If you keep a column after processing a batch, use
+            ``values.copy()`` so the rest of the batch can be freed.
+
         Examples
         --------
         >>> with conn.stream_query("SELECT price FROM trades", batch_size=4096) as batches:
@@ -485,6 +489,10 @@ class AsyncRestCluster(_RestConnection):
             values remain unmasked, and typed all-null columns retain their
             Arrow-derived NumPy dtype. The native reader masks these sentinel
             values and uses float64 for entirely null result columns.
+
+            Numeric arrays that share the Arrow batch buffer are read-only.
+            If you keep a column after processing a batch, use
+            ``values.copy()`` so the rest of the batch can be freed.
 
         Examples
         --------
