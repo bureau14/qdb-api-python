@@ -1,0 +1,102 @@
+env:
+  AWS_DEFAULT_REGION: eu-west-1
+  JUNIT_XML_FILE: build/test/pytest.xml
+  QDB_ENCRYPT_TRAFFIC: "1"
+
+steps:
+  - step_id: build
+    label: Build
+    matrix:
+      setup:
+        platform:
+          [linux-amd64-core2, linux-aarch64, windows-amd64-core2, macos-aarch64]
+        build_type: [Release, Debug]
+        py: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+      adjustments:
+        # Linux builds in the manylinux image and links the static libqdb_api.a,
+        # built by quasardb-build with gcc16, so the extension must be compiled
+        # and linked with gcc16 as well: its libstdc++ is the only one that
+        # defines the symbols the archive references. docker/Dockerfile copies
+        # the toolchain from bureau14/builder:rhel7 to this path.
+        - with: { os: linux }
+          container: { compose: docker/docker-compose.yml, run: pypa }
+          env:
+            PYTHON_CMD: python3
+            CMAKE_C_COMPILER: /usr/local/gcc16/bin/gcc
+            CMAKE_CXX_COMPILER: /usr/local/gcc16/bin/g++
+        # Elsewhere the agent has one interpreter per version, and names each in a
+        # variable of its own. The build scripts create their virtualenv and wheel
+        # with PYTHON_CMD, so its version sets the wheel's Python tags.
+        - with: { os: windows, py: "3.9" }
+          env: { PYTHON_CMD: $$QDB_CICD_AGENT_PYTHON_39_64_EXE }
+        - with: { os: windows, py: "3.10" }
+          env: { PYTHON_CMD: $$QDB_CICD_AGENT_PYTHON_310_64_EXE }
+        - with: { os: windows, py: "3.11" }
+          env: { PYTHON_CMD: $$QDB_CICD_AGENT_PYTHON_311_64_EXE }
+        - with: { os: windows, py: "3.12" }
+          env: { PYTHON_CMD: $$QDB_CICD_AGENT_PYTHON_312_64_EXE }
+        - with: { os: windows, py: "3.13" }
+          env: { PYTHON_CMD: $$QDB_CICD_AGENT_PYTHON_313_64_EXE }
+        - with: { os: windows, py: "3.14" }
+          env: { PYTHON_CMD: $$QDB_CICD_AGENT_PYTHON_314_64_EXE }
+        - with: { os: macos, py: "3.9" }
+          env: { PYTHON_CMD: $$QDB_CICD_AGENT_PYTHON_39_PATH }
+        - with: { os: macos, py: "3.10" }
+          env: { PYTHON_CMD: $$QDB_CICD_AGENT_PYTHON_310_PATH }
+        - with: { os: macos, py: "3.11" }
+          env: { PYTHON_CMD: $$QDB_CICD_AGENT_PYTHON_311_PATH }
+        - with: { os: macos, py: "3.12" }
+          env: { PYTHON_CMD: $$QDB_CICD_AGENT_PYTHON_312_PATH }
+        - with: { os: macos, py: "3.13" }
+          env: { PYTHON_CMD: $$QDB_CICD_AGENT_PYTHON_313_PATH }
+        - with: { os: macos, py: "3.14" }
+          env: { PYTHON_CMD: $$QDB_CICD_AGENT_PYTHON_314_PATH }
+        - with: { cpu: aarch64 }
+          env: { ARCH: aarch64 }
+        # qdb-documentation takes doc.tar.gz from this platform.
+        - with: { platform: linux-amd64-core2 }
+          commands:
+            - echo "+++ Build documentation"
+            - bash scripts/teamcity/30.doc.sh
+    env:
+      CMAKE_BUILD_TYPE: "{{matrix.build_type}}"
+      PYTHON_VERSION: "{{matrix.py}}"
+    retry:
+      automatic:
+        limit: 3
+    commands:
+      - echo \"+++ Start Services\"
+      - bash scripts/tests/setup/start-services.sh
+      - bash scripts/tests/rest-setup/start-services.sh
+      - echo \"+++ Run Tests\"
+      - bash scripts/cicd/20.test.sh
+      - echo \"+++ Run build\"
+      - bash scripts/cicd/10.build.sh
+    plugins:
+      - bureau14/qdb-artifacts#master:
+          download:
+            clean: true
+            projects:
+              # Debug builds too take the Release binaries of QuasarDB.
+              - project_id: quasardb-build
+                step: build
+                output-dir: qdb
+                extract: true
+                files:
+                  - "*-c-api.tar.zst!*"
+                  - "*-server.tar.zst!*"
+                  - "*-utils.tar.zst!*"
+              - project_id: qdb-api-rest
+                output-dir: qdb
+                extract: true
+                files:
+                  - "*-rest.*"
+          upload:
+            files:
+              - "dist/quasardb-*.whl"
+              - "dist/doc.tar.gz"
+            base_dir: dist
+          promote: {}
+      - bureau14/qdb-test-report#master:
+          job:
+            junit_input_path: "tests/build/test/*.xml"
