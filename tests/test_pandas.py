@@ -141,12 +141,17 @@ def test_dataframe_can_read_ranges(
     assert df5.shape[0] == (row_count / 4) * 3
 
 
-def test_write_dataframe(qdbpd_write_fn, df_with_table, qdbd_connection):
+@conftest.override_cluster_endpoints()
+def test_write_dataframe(
+    qdbpd_write_fn, df_with_table, qdbd_connection, native_connection
+):
     (ctype, dtype, df, table) = df_with_table
 
     # We always need to infer
-    qdbpd_write_fn(df, qdbd_connection, table, infer_types=True)
-    res = qdbpd.read_dataframe(qdbd_connection, table)
+    qdbpd_write_fn(
+        df, qdbd_connection, qdbd_connection.table(table.get_name()), infer_types=True
+    )
+    res = qdbpd.read_dataframe(native_connection, table)
 
     _assert_df_equal(df, res)
 
@@ -280,41 +285,50 @@ def test_write_dataframe_push_truncate(qdbpd_write_fn, qdbd_connection, df_with_
     _assert_df_equal(df1, df2)
 
 
+@conftest.override_cluster_endpoints()
 def test_write_dataframe_deduplicate(
-    qdbpd_write_fn, qdbd_connection, df_with_table, deduplicate
+    qdbpd_write_fn, qdbd_connection, native_connection, df_with_table, deduplicate
 ):
-    (_, _, df1, table) = df_with_table
-
     # Main validation:
     # 1. write once, no deduplication
     # 2. write again, with deduplication
-    # 3. read data again
+    # 3. read the stored rows from QuasarDB using the native connection
     #
-    # data from step 3 should be identical to the input dataframe, as all data
+    # Data from step 3 should be identical to the input dataframe, as all data
     # should be deduplicated upon insertion.
+    (_, _, df1, table) = df_with_table
+    write_table = qdbd_connection.table(table.get_name())
 
-    # Ensures that we can do a full-circle write and read of a dataframe
     qdbpd_write_fn(
-        df1, qdbd_connection, table, deduplicate=False, deduplication_mode="drop"
+        df1, qdbd_connection, write_table, deduplicate=False, deduplication_mode="drop"
     )
     qdbpd_write_fn(
-        df1, qdbd_connection, table, deduplicate=deduplicate, deduplication_mode="drop"
+        df1,
+        qdbd_connection,
+        write_table,
+        deduplicate=deduplicate,
+        deduplication_mode="drop",
     )
 
-    df2 = qdbpd.read_dataframe(qdbd_connection, table)
+    df2 = qdbpd.read_dataframe(native_connection, table)
 
     _assert_df_equal(df1, df2)
 
 
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_write_dataframe_create_table(
-    qdbpd_write_fn, qdbd_connection, gen_df, table_name
+    qdbpd_write_fn, qdbd_connection, native_connection, gen_df, table_name
 ):
     (_, _, df1) = gen_df
 
-    table = qdbd_connection.ts(table_name)
-    qdbpd_write_fn(df1, qdbd_connection, table, create=True)
+    # A REST handle supplies the name. The native writer must be able to
+    # create the table before looking up its metadata.
+    handle = qdbd_connection.table(table_name)
+    [table] = qdbpd_write_fn(df1, native_connection, handle, create=True)
 
-    df2 = qdbpd.read_dataframe(qdbd_connection, table)
+    df2 = qdbpd.read_dataframe(native_connection, table)
 
     _assert_df_equal(df1, df2)
 
@@ -326,17 +340,23 @@ def test_write_dataframe_create_table_twice(
     qdbpd_write_fn(df, qdbd_connection, table, create=True)
 
 
+@conftest.override_cluster_endpoints()
+@conftest.override_sparsify("none")
 def test_write_dataframe_create_table_with_shard_size(
-    qdbpd_write_fn, qdbd_connection, gen_df, table_name
+    qdbpd_write_fn, qdbd_connection, native_connection, gen_df, table_name
 ):
+    # Reuse the returned handle on a create conflict. The native metadata
+    # and rows verify that the conflict left the original table intact.
     (_, _, df1) = gen_df
-    table = qdbd_connection.ts(table_name)
-
-    qdbpd_write_fn(
-        df1, qdbd_connection, table, create=True, shard_size=timedelta(weeks=4)
+    shard_size = timedelta(weeks=4)
+    [table] = qdbpd_write_fn(
+        df1, qdbd_connection, table_name, create=True, shard_size=shard_size
     )
+    qdbpd_write_fn(df1, qdbd_connection, table, create=True, deduplicate=True)
 
-    df2 = qdbpd.read_dataframe(qdbd_connection, table)
+    native_table = native_connection.table(table_name)
+    assert native_table.get_shard_size() == shard_size
+    df2 = qdbpd.read_dataframe(native_connection, native_table)
 
     _assert_df_equal(df1, df2)
 
@@ -345,14 +365,13 @@ def test_write_dataframe_create_table_with_shard_size(
 def test_query(
     qdbpd_write_fn,  # parametrized
     qdbpd_query_fn,  # parametrized
-    native_connection,
     df_with_table,  # parametrized
     qdbd_connection,
     column_name,
     table_name,
 ):
     (_, _, df1, table) = df_with_table
-    qdbpd_write_fn(df1, native_connection, table)
+    qdbpd_write_fn(df1, qdbd_connection, table.get_name())
 
     df2 = (
         qdbpd_query_fn(
@@ -432,7 +451,7 @@ def test_regression_sc11057(qdbd_connection, native_connection, table_name):
     df = pd.DataFrame(data=data, index=idx)
 
     qdbpd.write_dataframe(
-        df, native_connection, table_name, create=True, infer_types=True
+        df, qdbd_connection, table_name, create=True, infer_types=True
     )
 
     q = 'select $timestamp, record_timestamp, unique_tagname from "{}"'.format(
@@ -443,7 +462,7 @@ def test_regression_sc11057(qdbd_connection, native_connection, table_name):
 
     qdbpd.write_dataframe(
         df_,
-        native_connection,
+        qdbd_connection,
         "{}_out".format(table_name),
         create=True,
         infer_types=True,
@@ -457,7 +476,7 @@ def test_regression_sc11057(qdbd_connection, native_connection, table_name):
 
 
 @conftest.override_cluster_endpoints()
-def test_regression_sc11084(qdbd_connection, native_connection, table_name):
+def test_regression_sc11084(qdbd_connection, table_name):
     """
     This test validates that, if one array starts with a significant amount of
     NULL values, it works properly. This addresses a bug that our "probe_mask" function
@@ -475,7 +494,7 @@ def test_regression_sc11084(qdbd_connection, native_connection, table_name):
 
     df = pd.DataFrame(data=data, index=idx)
     qdbpd.write_dataframe(
-        df, native_connection, table_name, create=True, infer_types=True
+        df, qdbd_connection, table_name, create=True, infer_types=True
     )
 
     df_ = qdbpd.query(

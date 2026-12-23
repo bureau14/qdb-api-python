@@ -61,6 +61,11 @@ class SessionWrapper:
         self._pool.release(self._conn)
 
 
+def unwrap(conn: Union[ClusterConnection, SessionWrapper]) -> ClusterConnection:
+    """Return the connection behind a pool session."""
+    return conn._conn if isinstance(conn, SessionWrapper) else conn
+
+
 class Pool:
     """
     A connection pool. This class should not be initialized directly, but

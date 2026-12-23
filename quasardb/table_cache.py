@@ -1,7 +1,14 @@
-import logging
-from typing import Dict, Optional
+from __future__ import annotations
 
+import logging
+from typing import TYPE_CHECKING, Dict, Optional, Union
+
+from quasardb.pool import unwrap
 from quasardb.quasardb import Cluster, Table
+from quasardb.typing import ClusterConnection
+
+if TYPE_CHECKING:
+    from quasardb.rest import RestTable
 
 logger = logging.getLogger("quasardb.table_cache")
 
@@ -43,14 +50,16 @@ def store(table: Table, table_name: Optional[str] = None) -> Table:
     return table
 
 
-def lookup(table_name: str, conn: Cluster) -> Table:
+def lookup(table_name: str, conn: ClusterConnection) -> Union[Table, RestTable]:
     """
-    Retrieves table from _cache if already exists. If it does not exist,
-    looks up the table from `conn` and puts it in the cache.
-
-    If `force_retrieve_metadata` equals True, we will ensure that the table's
-    metadata is
+    Retrieves a native table from _cache if it already exists. If it does not
+    exist, looks up the table from `conn` and puts it in the cache.
     """
+    conn = unwrap(conn)
+    if not isinstance(conn, Cluster):
+        # Native store() eagerly retrieves metadata. REST handles load their schema
+        # on first use and belong to the connection that fetches it.
+        return conn.table(table_name)
     if exists(table_name):
         return _cache[table_name]
 
@@ -58,3 +67,21 @@ def lookup(table_name: str, conn: Cluster) -> Table:
     table = conn.table(table_name)
 
     return store(table, table_name)
+
+
+def resolve(
+    table: Union[str, Table, RestTable], conn: ClusterConnection
+) -> Union[Table, RestTable]:
+    """Resolve a table on the connection that will write it."""
+    if isinstance(table, str):
+        return lookup(table, conn)
+
+    conn = unwrap(conn)
+    if isinstance(table, Table):
+        reuse = isinstance(conn, Cluster)
+    else:
+        reuse = table._cluster is conn
+    if reuse:
+        return table
+    # Foreign handles name the destination. Fetch its schema on the writing connection.
+    return conn.table(table.get_name())
