@@ -709,7 +709,7 @@ class _RestTable:
             if column.type == ColumnType.Symbol:
                 info["symtable"] = column.symtable
             payload_columns.append(info)
-        # TODO: Ask the REST maintainer how to specify table TTL on creation.
+        # The REST API cannot set a table's TTL at creation (QDB-20791).
         payload = {
             "name": self._name,
             "shard_size": shard_size // datetime.timedelta(milliseconds=1),
@@ -855,9 +855,8 @@ class _RestWriter:
                 "REST deduplicate must be a bool or list of column names"
             )
         if deduplicate is not False:
-            # The server requires explicit names in an enabled mode.
-            # TODO: Request a full-row option and an unambiguous column list
-            # in the REST server so it can resolve these keys itself.
+            # REST requires an explicit column list for full-row deduplication
+            # (QDB-20793). Include $timestamp and skip the routing field $table.
             names = (
                 schema.names[1:]
                 if not deduplicate or deduplicate is True
@@ -866,9 +865,8 @@ class _RestWriter:
             for name in names:
                 if name not in schema.names[1:]:
                     raise InvalidArgumentError(f"Unknown deduplication column: {name}")
-            # The server splits the URL-decoded value on commas. Escaping
-            # a comma on the wire would still give the server two names.
-            # TODO: Ask the REST maintainer whether this restriction is intended.
+            # The server splits the column list on commas after URL decoding,
+            # so even an escaped comma splits one name into two (QDB-20794).
             if any("," in name for name in names):
                 raise InvalidArgumentError(
                     "REST deduplication column names cannot contain commas"
