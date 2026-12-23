@@ -10,6 +10,7 @@ import conftest
 
 import quasardb
 import quasardb.numpy as qdbnp
+import quasardb.pandas as qdbpd
 import test_table as tslib
 from utils import assert_indexed_arrays_equal, assert_ma_equal
 
@@ -621,6 +622,31 @@ def test_query_valid_results(
 
     (idx, res) = qdbnp.query(qdbd_connection, q, index="$timestamp")
     assert_indexed_arrays_equal((index, data), (idx, res[0]))
+
+
+@conftest.override_cluster_endpoints(
+    transports=("rest-http",), security=("insecure",), query_modes=("async",)
+)
+@conftest.override_cdtypes(np.dtype("float64"))
+@conftest.override_sparsify("partial")
+@conftest.override_row_count(65_537)
+def test_async_rest_adapters_preserve_index_and_nulls_across_batches(
+    array_with_index_and_table, native_connection, adapter_query
+):
+    """The extra row forces query_async to concatenate two or more batches."""
+    data, timestamps, column, query = _prepare_query_test(
+        array_with_index_and_table, native_connection
+    )
+    rows = np.arange(len(data))
+    index, columns = adapter_query(qdbnp, query, dict=True)
+    assert_indexed_arrays_equal((rows, data), (index, columns[column]))
+
+    expected = pd.DataFrame(
+        {"$timestamp": timestamps, column: data}, index=pd.Index(rows, name="$index")
+    )
+    pd.testing.assert_frame_equal(
+        adapter_query(qdbpd, query), expected, check_exact=True
+    )
 
 
 @conftest.override_cluster_endpoints()

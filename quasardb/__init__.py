@@ -170,4 +170,8 @@ def __getattr__(name):
         from .rest import RestCluster
 
         return RestCluster
+    if name == "AsyncRestCluster":
+        from .rest import AsyncRestCluster
+
+        return AsyncRestCluster
     raise AttributeError(name)

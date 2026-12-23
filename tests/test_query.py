@@ -422,7 +422,7 @@ def test_returns_count_data_with_count_select_numpy(
 
 
 @conftest.override_cluster_endpoints()
-def test_string_query_returns_unicode_numpy(
+def test_string_query_numpy_dtype_by_transport(
     qdbd_connection, native_connection, table, intervals
 ):
     start_time = tslib._start_time(intervals)
@@ -437,8 +437,10 @@ def test_string_query_returns_unicode_numpy(
     assert len(res) == 1
     xs = res[0]
 
-    # The concrete dtype is U<n> (n = longest string); compare by kind.
-    assert qdbnp.dtypes_equal(xs.dtype, np.dtype("unicode"))
+    # Native decodes directly into fixed-width Unicode arrays. REST keeps
+    # PyArrow's Python strings to avoid padding every row to the longest value.
+    expected_kind = "O" if isinstance(qdbd_connection, quasardb.RestCluster) else "U"
+    assert xs.dtype.kind == expected_kind
     np.testing.assert_array_equal(xs, inserted_string_data[1])
 
 

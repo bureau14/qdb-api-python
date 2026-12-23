@@ -1,6 +1,6 @@
 # pylint: disable=C0103,C0111,C0302,W0212
 import math
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 
 import pytest
 import conftest
@@ -74,7 +74,12 @@ def test_stream_query_equals_query_numpy(
     assert len(batches) > 1
     streamed = _concat_column(batches, column_name)
 
-    assert streamed.dtype.kind == expected[column_name].dtype.kind
+    # Native decodes directly into fixed-width Unicode arrays. REST keeps
+    # PyArrow's Python strings to avoid padding every row to the longest value.
+    expected_kind = expected[column_name].dtype.kind
+    if expected_kind == "U" and isinstance(qdbd_connection, quasardb.RestCluster):
+        expected_kind = "O"
+    assert streamed.dtype.kind == expected_kind
     assert_ma_equal(streamed, expected[column_name])
 
 
@@ -106,14 +111,16 @@ def test_stream_query_batching_contract(
     assert len(batches[-1][column_name]) == remainder
 
 
-@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
+@conftest.override_cluster_endpoints(
+    transports=("rest-http", "rest-https"), query_modes=("sync", "async")
+)
 @pytest.mark.parametrize(
     ("reader_batch_size", "row_count"),
     [(2048, 3 * 2048 + 1), (65536, 100)],
     indirect=["reader_batch_size"],
 )
 def test_rest_stream_query_batching_contract(
-    rest_connection,
+    rest_query,
     native_connection,
     table,
     intervals,
@@ -125,7 +132,8 @@ def test_rest_stream_query_batching_contract(
     )
     column_name = qlib._column_name(table, "double")
     query = _select_column_query(table, column_name)
-    batches = _stream_batches(rest_connection, query, reader_batch_size)
+
+    batches = rest_query(query, batch_size=reader_batch_size)
 
     assert all(0 < len(batch[column_name]) <= reader_batch_size for batch in batches)
     assert_ma_equal(
@@ -334,10 +342,10 @@ def test_stream_query_mixed_type_column_raises(
 # numpy layer
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
 @pytest.mark.parametrize("value_type", all_value_types)
 def test_qdbnp_stream_query_equals_query(
-    qdbd_connection, value_type, native_connection, table, intervals
+    adapter_query, qdbd_connection, value_type, native_connection, table, intervals
 ):
     batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
     qlib._insert_points(
@@ -350,11 +358,9 @@ def test_qdbnp_stream_query_equals_query(
     column_name = qlib._column_name(table, value_type)
     query = _select_column_query(table, column_name)
 
-    (expected_idx, expected_cols) = qdbnp.query(qdbd_connection, query, dict=True)
+    (expected_idx, expected_cols) = qdbnp.query(native_connection, query, dict=True)
 
-    batches = list(
-        qdbnp.stream_query(qdbd_connection, query, dict=True, batch_size=batch_size)
-    )
+    batches = adapter_query(qdbnp, query, stream=True, dict=True, batch_size=batch_size)
 
     assert len(batches) > 1
     assert all(0 < len(idx) <= batch_size for idx, _ in batches)
@@ -363,11 +369,14 @@ def test_qdbnp_stream_query_equals_query(
 
     np.testing.assert_array_equal(streamed_idx, expected_idx)
     assert_ma_equal(streamed_col, expected_cols[column_name])
+    idx, cols = adapter_query(qdbnp, query, dict=True)
+    np.testing.assert_array_equal(idx, expected_idx)
+    assert_ma_equal(cols[column_name], expected_cols[column_name])
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
 def test_qdbnp_stream_query_default_index_is_offset_aware(
-    qdbd_connection, native_connection, table, intervals
+    adapter_query, qdbd_connection, native_connection, table, intervals
 ):
     batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
 
@@ -383,7 +392,7 @@ def test_qdbnp_stream_query_default_index_is_offset_aware(
 
     idx_batches = []
     offset = 0
-    for idx, _ in qdbnp.stream_query(qdbd_connection, query, batch_size=batch_size):
+    for idx, _ in adapter_query(qdbnp, query, stream=True, batch_size=batch_size):
         np.testing.assert_array_equal(idx, np.arange(offset, offset + len(idx)))
         idx_batches.append(idx)
         offset += len(idx)
@@ -392,9 +401,9 @@ def test_qdbnp_stream_query_default_index_is_offset_aware(
     np.testing.assert_array_equal(np.concatenate(idx_batches), np.arange(row_count))
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
 def test_qdbnp_stream_query_named_index(
-    qdbd_connection, native_connection, table, intervals
+    adapter_query, qdbd_connection, native_connection, table, intervals
 ):
     batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
     qlib._insert_points(
@@ -406,8 +415,8 @@ def test_qdbnp_stream_query_named_index(
     (expected_idx, _) = qdbnp.query(qdbd_connection, query, index="$timestamp")
 
     idx_batches = []
-    for idx, cols in qdbnp.stream_query(
-        qdbd_connection, query, index="$timestamp", dict=True, batch_size=batch_size
+    for idx, cols in adapter_query(
+        qdbnp, query, stream=True, index="$timestamp", dict=True, batch_size=batch_size
     ):
         assert idx.dtype.kind == "M"
         assert "$timestamp" not in cols
@@ -416,9 +425,9 @@ def test_qdbnp_stream_query_named_index(
     np.testing.assert_array_equal(np.concatenate(idx_batches), expected_idx)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
 def test_qdbnp_stream_query_dict_and_list_shapes(
-    qdbd_connection, native_connection, table, intervals
+    adapter_query, qdbd_connection, native_connection, table, intervals
 ):
     batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
     qlib._insert_points(
@@ -427,26 +436,29 @@ def test_qdbnp_stream_query_dict_and_list_shapes(
     column_name = qlib._column_name(table, "double")
     query = 'SELECT $timestamp, "{}" FROM "{}"'.format(column_name, table.get_name())
 
-    for _, cols in qdbnp.stream_query(
-        qdbd_connection, query, index="$timestamp", dict=True, batch_size=batch_size
+    for _, cols in adapter_query(
+        qdbnp, query, stream=True, index="$timestamp", dict=True, batch_size=batch_size
     ):
         assert isinstance(cols, dict)
         assert list(cols.keys()) == [column_name]
 
-    for _, cols in qdbnp.stream_query(
-        qdbd_connection, query, index="$timestamp", dict=False, batch_size=batch_size
+    for _, cols in adapter_query(
+        qdbnp, query, stream=True, index="$timestamp", dict=False, batch_size=batch_size
     ):
         assert isinstance(cols, list)
         assert len(cols) == 1
 
 
-@conftest.override_cluster_endpoints()
-def test_qdbnp_stream_query_empty_result_yields_zero_batches(qdbd_connection, table):
+@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+def test_qdbnp_stream_query_empty_result_yields_zero_batches(adapter_query, table):
     query = 'SELECT * FROM "{}" IN RANGE(2016-01-01, 2016-12-12)'.format(
         table.get_name()
     )
 
-    assert list(qdbnp.stream_query(qdbd_connection, query)) == []
+    assert adapter_query(qdbnp, query, stream=True) == []
+    rows, columns = adapter_query(qdbnp, query)
+    assert rows.size == 0 and rows.dtype == np.dtype("datetime64[ns]")
+    assert columns == []
 
 
 def test_qdbnp_stream_query_dml_yields_zero_batches(qdbd_connection, table):
@@ -528,10 +540,10 @@ def test_qdbpd_query_equals_stream_query_concat(
 
 
 # Contract: stream/concat equivalence holds for every column value type.
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
 @pytest.mark.parametrize("value_type", all_value_types)
 def test_qdbpd_query_all_value_types(
-    qdbd_connection, value_type, native_connection, table, intervals
+    adapter_query, qdbd_connection, value_type, native_connection, table, intervals
 ):
     batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
     qlib._insert_points(
@@ -544,17 +556,16 @@ def test_qdbpd_query_all_value_types(
     column_name = qlib._column_name(table, value_type)
     query = _select_column_query(table, column_name)
 
-    expected = qdbpd.query(qdbd_connection, query)
-    batches = list(qdbpd.stream_query(qdbd_connection, query, batch_size=batch_size))
+    expected = qdbpd.query(native_connection, query)
+    batches = adapter_query(qdbpd, query, stream=True, batch_size=batch_size)
     assert len(batches) > 1
     assert all(0 < len(frame) <= batch_size for frame in batches)
     streamed = pd.concat(batches)
-    # String-like columns may differ in exact `U<n>` width across code paths;
-    # only the dtype kind is contractual.
     assert streamed[column_name].dtype.kind == expected[column_name].dtype.kind
     np.testing.assert_array_equal(
         streamed[column_name].to_numpy(), expected[column_name].to_numpy()
     )
+    pd.testing.assert_frame_equal(adapter_query(qdbpd, query), expected)
 
     if isinstance(qdbd_connection, quasardb.RestCluster):
         # Use the native pandas conversion as an independent reference for REST.
@@ -564,9 +575,9 @@ def test_qdbpd_query_all_value_types(
 
 # Contract: the default index is a running 0..n-1 named "$index" that
 # continues across batches.
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
 def test_qdbpd_stream_query_default_index(
-    qdbd_connection, native_connection, table, intervals
+    adapter_query, qdbd_connection, native_connection, table, intervals
 ):
     batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
 
@@ -582,7 +593,7 @@ def test_qdbpd_stream_query_default_index(
 
     batches = []
     offset = 0
-    for df in qdbpd.stream_query(qdbd_connection, query, batch_size=batch_size):
+    for df in adapter_query(qdbpd, query, stream=True, batch_size=batch_size):
         assert df.index.name == "$index"
         np.testing.assert_array_equal(
             df.index.to_numpy(), np.arange(offset, offset + len(df))
@@ -598,9 +609,9 @@ def test_qdbpd_stream_query_default_index(
 
 # Contract: a named index column becomes the DataFrame index and is removed
 # from the columns.
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
 def test_qdbpd_stream_query_named_index(
-    qdbd_connection, native_connection, table, intervals
+    adapter_query, qdbd_connection, native_connection, table, intervals
 ):
     batch_size, row_count = _batch_size_and_row_count(qdbd_connection)
     qlib._insert_points(
@@ -609,8 +620,8 @@ def test_qdbpd_stream_query_named_index(
     column_name = qlib._column_name(table, "double")
     query = 'SELECT $timestamp, "{}" FROM "{}"'.format(column_name, table.get_name())
 
-    for df in qdbpd.stream_query(
-        qdbd_connection, query, index="$timestamp", batch_size=batch_size
+    for df in adapter_query(
+        qdbpd, query, stream=True, index="$timestamp", batch_size=batch_size
     ):
         assert df.index.name == "$timestamp"
         assert df.index.dtype.kind == "M"
@@ -619,15 +630,16 @@ def test_qdbpd_stream_query_named_index(
 
 # Contract: an empty result streams zero DataFrames, while query() preserves
 # the legacy empty shape (empty frame with named index).
-@conftest.override_cluster_endpoints()
-def test_qdbpd_query_empty_result(qdbd_connection, table):
+@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+def test_qdbpd_query_empty_result(adapter_query, table):
     query = 'SELECT * FROM "{}" IN RANGE(2016-01-01, 2016-12-12)'.format(
         table.get_name()
     )
 
-    assert list(qdbpd.stream_query(qdbd_connection, query)) == []
+    assert adapter_query(qdbpd, query, stream=True) == []
 
-    df = qdbpd.query(qdbd_connection, query)
+    df = adapter_query(qdbpd, query)
+    assert df.index.dtype == np.dtype("datetime64[ns]")
     assert len(df) == 0
     assert df.index.name == "$index"
 

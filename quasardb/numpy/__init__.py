@@ -33,6 +33,7 @@ import time
 import warnings
 from typing import (
     Any,
+    AsyncGenerator,
     Dict,
     Iterable,
     Iterator,
@@ -42,7 +43,6 @@ from typing import (
     Tuple,
     Type,
     Union,
-    cast,
 )
 
 import quasardb
@@ -1142,7 +1142,7 @@ def stream_query(
     Parameters:
     -----------
 
-    cluster : quasardb.Cluster
+    cluster : quasardb.Cluster or quasardb.RestCluster
       Active connection to the QuasarDB cluster
 
     query : str
@@ -1177,6 +1177,13 @@ def stream_query(
       results yield zero batches. Results with duplicate column names collapse
       to the last occurrence.
 
+      REST returns string columns as NumPy ``object`` arrays. The native
+      client returns NumPy Unicode (``U``) arrays.
+
+      On REST connections, numeric arrays that share the Arrow batch buffer are
+      read-only. If you keep a column after processing a batch, use
+      ``values.copy()`` so the rest of the batch can be freed.
+
     Examples:
     ---------
 
@@ -1208,33 +1215,172 @@ def stream_query(
             offset += n
 
 
+_QueryBatch = Tuple[NDArrayAny, Dict[str, MaskedArrayAny]]
+
+
+def _copy_read_only_arrays(
+    batch: Tuple[NDArrayAny, Union[Dict[str, MaskedArrayAny], List[MaskedArrayAny]]]
+) -> _QueryBatch:
+    # A single REST column or index can keep the entire Arrow batch alive.
+    # Copy its read-only views on arrival so we can free each column's inputs
+    # as soon as we concatenate it. Native arrays and generated indexes are
+    # writable and already independent, so they pass through without a copy.
+    index, columns = batch
+    assert isinstance(columns, dict)
+    for name, values in columns.items():
+        if not values.flags.writeable:
+            columns[name] = values.copy()
+    if not index.flags.writeable:
+        index = index.copy()
+    return index, columns
+
+
 def _concat_query_batches(
-    batches: Iterable[
-        Tuple[NDArrayAny, Union[Dict[str, MaskedArrayAny], List[MaskedArrayAny]]]
-    ],
-    dict: bool,
+    batches: List[_QueryBatch], as_dict: bool
 ) -> Tuple[NDArrayAny, Union[Dict[str, MaskedArrayAny], List[MaskedArrayAny]]]:
-    xs = list(batches)
+    if not batches:
+        # A zero-row C result carries no schema. Preserve the legacy shape.
+        return np.array([], np.dtype("datetime64[ns]")), {} if as_dict else []
 
-    if len(xs) == 0:
-        # Preserves the legacy empty-result shape; column names are
-        # unavailable because a zero-row C result carries no schema.
-        return (np.array([], np.dtype("datetime64[ns]")), {} if dict else [])
+    if len(batches) == 1:
+        index, columns = batches[0]
+    else:
+        index = np.concatenate([rows for rows, _ in batches])
+        parts = [columns for _, columns in batches]
+        batches.clear()
+        # The stream fixes column order across batches. Pop each column's
+        # inputs so they are freed before we allocate the next output.
+        columns = {
+            name: _concat_masked([batch.pop(name) for batch in parts])
+            for name in list(parts[0])
+        }
 
-    if len(xs) == 1:
-        return xs[0]
+    return index, columns if as_dict else list(columns.values())
 
-    idx = np.concatenate([x[0] for x in xs])
 
-    # Keys and positions are identical across batches because the stream
-    # schema is fixed when the stream is opened. The casts narrow the
-    # dict-or-list union for mypy; the `dict` flag decides which member it is.
-    if dict:
-        ds = [cast(Dict[str, MaskedArrayAny], x[1]) for x in xs]
-        return idx, {k: _concat_masked([d[k] for d in ds]) for k in ds[0].keys()}
+async def stream_query_async(
+    cluster: quasardb.AsyncRestCluster,
+    query: str,
+    *,
+    index: Optional[Union[str, int]] = None,
+    dict: bool = False,
+    batch_size: Optional[int] = 2**16,
+) -> AsyncGenerator[
+    Tuple[NDArrayAny, Union[Dict[str, MaskedArrayAny], List[MaskedArrayAny]]], None
+]:
+    """
+    Execute a query and stream the results as numpy arrays. Returns an async generator
+    yielding one `(index, dict | list[np.array])` pair per batch, with the same
+    shape `query_async()` returns. Useful when traversing a large result set which
+    does not fit into memory.
 
-    ls = [cast(List[MaskedArrayAny], x[1]) for x in xs]
-    return idx, [_concat_masked(list(cols)) for cols in zip(*ls)]
+    Parameters:
+    -----------
+
+    cluster : quasardb.AsyncRestCluster
+      Enter with ``async with quasardb.AsyncRestCluster(uri) as conn``.
+
+    query : str
+      The query to execute.
+
+    index : optional[str | int]
+      If provided, resolves column and uses that as the index. If string (e.g.
+      `$timestamp`), uses that column as the index. If int (e.g. `1`), looks up
+      the column based on that offset. A masked value in a named index column
+      raises ValueError at the offending batch.
+      If not provided, the default index is a running 0..n-1 that continues
+      across batches.
+
+    dict : bool
+      If true, returns data arrays as a dict, otherwise a list of np.arrays.
+      Defaults to False.
+
+    batch_size : optional[int]
+      The maximum number of rows per yielded batch. If unset, uses 2^16 (65536)
+      rows as batch size by default.
+      The REST server accepts integer batch sizes from 2048
+      through 65536 rows, inclusive, and may return fewer rows in any batch.
+
+    Returns:
+    --------
+
+    async_iterator[tuple[numpy.ndarray, dict[str, numpy.ma.MaskedArray] | list[numpy.ma.MaskedArray]]]
+      One (index, columns) pair per batch. Dtypes are stable across batches
+      because the schema is probed once when the stream is opened. Empty
+      results yield zero batches. Results with duplicate column names collapse
+      to the last occurrence.
+
+      REST returns string columns as NumPy ``object`` arrays. The native
+      client returns NumPy Unicode (``U``) arrays.
+
+      On REST connections, numeric arrays that share the Arrow batch buffer are
+      read-only. If you keep a column after processing a batch, use
+      ``values.copy()`` so the rest of the batch can be freed.
+
+    Examples:
+    ---------
+
+    >>> from contextlib import aclosing
+    >>> async with quasardb.AsyncRestCluster(uri) as conn:
+    ...     stream = qdbnp.stream_query_async(conn, "SELECT * FROM my_table", dict=True)
+    ...     async with aclosing(stream):
+    ...         async for idx, cols in stream:
+    ...             process(idx, cols)
+    """
+    offset = 0
+    async with cluster.stream_query_async(
+        query, batch_size=2**16 if batch_size is None else batch_size
+    ) as stream:
+        async for batch in stream:
+            rows, columns = _xform_query_results(
+                list(batch.items()), index, dict, offset=offset
+            )
+            offset += rows.size
+            yield rows, columns
+
+
+async def query_async(
+    cluster: quasardb.AsyncRestCluster,
+    query: str,
+    index: Optional[Union[str, int]] = None,
+    dict: bool = False,
+) -> Tuple[NDArrayAny, Union[Dict[str, MaskedArrayAny], List[MaskedArrayAny]]]:
+    """
+    Execute a query and return the results as numpy arrays. The shape of the return value
+    is always:
+
+      tuple[index, dict | list[np.array]]
+
+
+    If `dict` is True, constructs a dict[str, np.array] where the key is the column name.
+    Otherwise, it returns a list of all the individual data arrays.
+
+    Results with duplicate column names collapse to the last occurrence.
+
+    REST returns string columns as NumPy ``object`` arrays. The native
+    client returns NumPy Unicode (``U``) arrays.
+
+    Parameters:
+    -----------
+
+    cluster : quasardb.AsyncRestCluster
+      Enter with ``async with quasardb.AsyncRestCluster(uri) as conn``.
+
+    query : str
+      The query to execute.
+
+    index : optional[str | int]
+      If provided, resolves column and uses that as the index. If string (e.g. `$timestamp`), uses
+      that column as the index. If int (e.g. `1`), looks up the column based on that offset.
+
+    dict : bool
+      If true, returns data arrays as a dict, otherwise a list of np.arrays.
+      Defaults to False.
+
+    """
+    stream = stream_query_async(cluster, query, index=index, dict=True)
+    batches = [_copy_read_only_arrays(batch) async for batch in stream]
+    return _concat_query_batches(batches, as_dict=dict)
 
 
 def query(
@@ -1255,10 +1401,13 @@ def query(
 
     Results with duplicate column names collapse to the last occurrence.
 
+    REST returns string columns as NumPy ``object`` arrays. The native
+    client returns NumPy Unicode (``U``) arrays.
+
     Parameters:
     -----------
 
-    cluster : quasardb.Cluster
+    cluster : quasardb.Cluster or quasardb.RestCluster
       Active connection to the QuasarDB cluster
 
     query : str
@@ -1274,6 +1423,6 @@ def query(
 
     """
 
-    batches = stream_query(cluster, query, index=index, dict=dict)
-
-    return _concat_query_batches(batches, dict)
+    stream = stream_query(cluster, query, index=index, dict=True)
+    batches = [_copy_read_only_arrays(batch) for batch in stream]
+    return _concat_query_batches(batches, as_dict=dict)

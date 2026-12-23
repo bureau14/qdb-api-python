@@ -14,6 +14,7 @@ from typing import Union
 from typing_extensions import Self
 
 from . import quasardb
+from .rest import AsyncRestCluster as AsyncRestCluster
 from .rest import RestCluster as RestCluster
 
 from quasardb.quasardb import (
