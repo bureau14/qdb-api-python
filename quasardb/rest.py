@@ -1053,8 +1053,10 @@ def _estimated_payload_fits(columns: List[MaskedArrayAny]) -> bool:
             if remaining < 0:
                 return False
         elif column.dtype.kind == "O":
-            # nbytes counts only pointers. Scan the values in blocks so
-            # compressed() copies at most 32 KiB of pointers on 64-bit hosts.
+            # nbytes counts only pointers. At 4,096 rows, compressed() copies
+            # at most 32 KiB of pointers per block on 64-bit hosts. Larger
+            # blocks gave little speedup in Arrow encoding benchmarks and can
+            # copy more pointers than needed before the scan hits the byte limit.
             block_size = 4096
             for start in range(0, len(column), block_size):
                 for value in column[start : start + block_size].compressed():
