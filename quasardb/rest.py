@@ -401,6 +401,8 @@ class RestCluster(_RestConnection):
             values remain unmasked, and typed all-null columns retain their
             Arrow-derived NumPy dtype. The native reader masks these sentinel
             values and uses float64 for entirely null result columns.
+            REST returns string columns as NumPy object arrays. The native
+            reader returns NumPy Unicode (``U``) arrays.
 
             Numeric arrays that share the Arrow batch buffer are read-only.
             If you keep a column after processing a batch, use
@@ -548,6 +550,8 @@ class AsyncRestCluster(_RestConnection):
             values remain unmasked, and typed all-null columns retain their
             Arrow-derived NumPy dtype. The native reader masks these sentinel
             values and uses float64 for entirely null result columns.
+            REST returns string columns as NumPy object arrays. The native
+            reader returns NumPy Unicode (``U``) arrays.
 
             Numeric arrays that share the Arrow batch buffer are read-only.
             If you keep a column after processing a batch, use

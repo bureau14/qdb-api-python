@@ -166,7 +166,8 @@ async def stream_query_async(
     )
     try:
         async for rows, columns in stream:
-            yield pd.DataFrame(columns, index=pd.Index(rows, copy=False, name=name))
+            # An index that shares a REST column keeps the entire Arrow batch alive.
+            yield pd.DataFrame(columns, index=pd.Index(rows, copy=True, name=name))
     finally:
         await stream.aclose()
 
@@ -331,7 +332,8 @@ def stream_query(
     for idx, m in qdbnp.stream_query(
         cluster, query, index=index, dict=True, batch_size=batch_size
     ):
-        yield pd.DataFrame(m, index=pd.Index(idx, copy=False, name=index_name))
+        # An index that shares a REST column keeps the entire Arrow batch alive.
+        yield pd.DataFrame(m, index=pd.Index(idx, copy=True, name=index_name))
 
 
 def stream_dataframes(

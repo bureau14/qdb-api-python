@@ -172,7 +172,8 @@ When adding a test:
   wrap it. `Cluster.stream_query()` (wrapped by `qdbnp.stream_query` /
   `qdbpd.stream_query`) streams results in batches for results that do not
   fit in memory; schema is probed once at open, so dtypes are stable across
-  batches. String columns come back as numpy `U` arrays.
+  batches. REST returns string columns as NumPy `object` arrays. The native
+  client returns NumPy Unicode (`U`) arrays.
 - **Entries**: scalar types Blob, String, Integer, Double, Timestamp; tags
   for lookup (`find()`).
 - **Errors**: all inherit `quasardb.Error`; specific subclasses like
