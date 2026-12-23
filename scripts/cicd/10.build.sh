@@ -71,7 +71,7 @@ ${VENV_PYTHON} -m pip install -r dev-requirements.txt
 export DISTUTILS_DEBUG=1
 export QDB_TESTS_ENABLED=OFF
 
-${VENV_PYTHON} -m build -w
+build_wheel
 
 for whl in dist/*.whl; do
     relabel_wheel "$whl"

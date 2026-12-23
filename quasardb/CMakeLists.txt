@@ -465,6 +465,18 @@ if(QDB_TESTS_ENABLED)
   )
 endif()
 
+# Visual Studio does not use CMAKE_CXX_COMPILER_LAUNCHER. As in quasardb,
+# invoke ccache as cl.exe and give MSBuild one source per invocation.
+if(CMAKE_GENERATOR MATCHES "Visual Studio" AND DEFINED ENV{QDB_WHEEL_CCACHE})
+  set(ccache_dir "${CMAKE_BINARY_DIR}/ccache")
+  configure_file("$ENV{QDB_WHEEL_CCACHE}" "${ccache_dir}/cl.exe" COPYONLY)
+  list(APPEND CMAKE_VS_GLOBALS
+    "CLToolExe=cl.exe"
+    "CLToolPath=${ccache_dir}"
+    "ObjectFileName=$(IntDir)%(Filename).obj"
+    "UseMultiToolTask=true")
+endif()
+
 # step 3: build
 pybind11_add_module(
   quasardb
@@ -472,7 +484,9 @@ pybind11_add_module(
   ${QDB_FILES}
   ${QDB_TEST_FILES})
 
-target_compile_definitions(quasardb PUBLIC QDB_PY_VERSION="${QDB_PY_VERSION}" QDB_GIT_HASH="${QDB_GIT_HASH}")
+target_compile_definitions(quasardb PUBLIC QDB_PY_VERSION="${QDB_PY_VERSION}")
+# Only properties.cpp includes version.hpp. Keep other cache keys stable across commits.
+set_property(SOURCE properties.cpp APPEND PROPERTY COMPILE_DEFINITIONS QDB_GIT_HASH="${QDB_GIT_HASH}")
 if(QDB_LINK_STATIC_LIB)
   # libqdb_api.a bundles every QuasarDB dependency (rocksdb, tbb, arrow, ...);
   # only the C runtime and the C++ runtime are left for the final link. The

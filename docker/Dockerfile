@@ -9,6 +9,20 @@ FROM ${BUILDER_IMAGE} AS toolchain
 
 FROM quay.io/pypa/$PLATFORM:${TAG}
 
+# Use the standalone binary for each manylinux architecture without changing
+# the runtime libraries against which the extension is linked.
+ARG ARCH
+RUN case "$ARCH" in \
+      x86_64) sha=630c34ec94d451b200f5b14a6a25580d6a45bc80c394b7e0b93e33556eee5d32 ;; \
+      aarch64) sha=b01c270c245e41998ab777164aba085dbeb23ce515f4e2134a1fdddabf0bf6ad ;; \
+      *) exit 1 ;; \
+    esac && \
+    name="ccache-4.12.2-linux-$ARCH" && \
+    curl -fsSL --retry 3 "https://github.com/ccache/ccache/releases/download/v4.12.2/$name.tar.xz" -o /tmp/ccache.tar.xz && \
+    echo "$sha  /tmp/ccache.tar.xz" | sha256sum -c - && \
+    tar -xJf /tmp/ccache.tar.xz -C /usr/local/bin --strip-components=1 "$name/ccache" && \
+    rm /tmp/ccache.tar.xz && /usr/local/bin/ccache --version
+
 ARG PYTHON_VERSION
 
 # On Linux the extension links the static libqdb_api.a, which quasardb-build
