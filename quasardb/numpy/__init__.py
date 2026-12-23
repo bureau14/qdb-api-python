@@ -1177,6 +1177,9 @@ def stream_query(
       results yield zero batches. Results with duplicate column names collapse
       to the last occurrence.
 
+      REST returns string columns as NumPy ``object`` arrays. The native
+      client returns NumPy Unicode (``U``) arrays.
+
       On REST connections, numeric arrays that share the Arrow batch buffer are
       read-only. If you keep a column after processing a batch, use
       ``values.copy()`` so the rest of the batch can be freed.
@@ -1307,6 +1310,9 @@ async def stream_query_async(
       results yield zero batches. Results with duplicate column names collapse
       to the last occurrence.
 
+      REST returns string columns as NumPy ``object`` arrays. The native
+      client returns NumPy Unicode (``U``) arrays.
+
       On REST connections, numeric arrays that share the Arrow batch buffer are
       read-only. If you keep a column after processing a batch, use
       ``values.copy()`` so the rest of the batch can be freed.
@@ -1351,6 +1357,9 @@ async def query_async(
 
     Results with duplicate column names collapse to the last occurrence.
 
+    REST returns string columns as NumPy ``object`` arrays. The native
+    client returns NumPy Unicode (``U``) arrays.
+
     Parameters:
     -----------
 
@@ -1391,6 +1400,9 @@ def query(
     Otherwise, it returns a list of all the individual data arrays.
 
     Results with duplicate column names collapse to the last occurrence.
+
+    REST returns string columns as NumPy ``object`` arrays. The native
+    client returns NumPy Unicode (``U``) arrays.
 
     Parameters:
     -----------
