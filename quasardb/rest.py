@@ -792,7 +792,10 @@ class RestWriterData:
         index: NDArrayTime,
         columns: List[MaskedArrayAny],
     ) -> None:
-        """Stage normalized arrays for REST submission."""
+        """Stage a batch with one value per timestamp in every column.
+
+        Raise InvalidArgumentError if any column length differs from the index.
+        """
         # Native WriterData also requires nanoseconds. Casting integers here
         # would silently interpret inputs such as Unix seconds as nanoseconds.
         index = np.asarray(index)
@@ -800,6 +803,11 @@ class RestWriterData:
             raise IncompatibleTypeError(
                 "The write index must have dtype datetime64[ns]"
             )
+        for column in columns:
+            if len(column) != len(index):
+                raise InvalidArgumentError(
+                    "every data array should be exactly the same length as the index array"
+                )
         self.batches.append((table, index, columns))
 
 

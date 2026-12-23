@@ -78,9 +78,10 @@ def resolve(
 
     conn = unwrap(conn)
     if isinstance(table, Table):
-        if isinstance(conn, Cluster):
-            return table
-    elif table._cluster is conn:
+        reuse = isinstance(conn, Cluster)
+    else:
+        reuse = table._cluster is conn
+    if reuse:
         return table
     # Foreign handles name the destination. Fetch its schema on the writing connection.
     return conn.table(table.get_name())

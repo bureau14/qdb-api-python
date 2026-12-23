@@ -117,7 +117,7 @@ def test_positional_args_decorator(entry_name):
 
 
 @conftest.override_cluster_endpoints(transports=("rest-http",), security=("secure",))
-def test_pooled_rest_bypasses_native_table_cache(
+def test_pooled_rest_connection_ignores_cached_native_table(
     cluster_settings, native_connection, table_name
 ):
     table = native_connection.table(table_name)

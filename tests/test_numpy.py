@@ -250,19 +250,23 @@ def test_provide_index_as_dict_has_no_side_effects_sc16279(
 
 
 @conftest.override_cluster_endpoints()
-def test_invalid_deduplication_options(qdbd_connection, table_name):
-    table = qdbd_connection.table(table_name)
-    table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "n")])
-    index = np.array(["2026-01-01"], dtype="datetime64[ns]")
-    for options, error in (
+@pytest.mark.parametrize(
+    "options,error",
+    [
         ({"deduplication_mode": "unknown"}, RuntimeError),
         ({"deduplicate": ["missing"]}, RuntimeError),
         ({"deduplicate": 1}, TypeError),
-    ):
-        with pytest.raises(error):
-            qdbnp.write_arrays(
-                [np.array([1])], qdbd_connection, table, index=index, **options
-            )
+    ],
+    ids=["unknown-mode", "missing-column", "invalid-type"],
+)
+def test_invalid_deduplication_options(qdbd_connection, table_name, options, error):
+    table = qdbd_connection.table(table_name)
+    table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "n")])
+    index = np.array(["2026-01-01"], dtype="datetime64[ns]")
+    with pytest.raises(error):
+        qdbnp.write_arrays(
+            [np.array([1])], qdbd_connection, table, index=index, **options
+        )
 
 
 @conftest.override_cluster_endpoints()
