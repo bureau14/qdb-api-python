@@ -465,18 +465,6 @@ if(QDB_TESTS_ENABLED)
   )
 endif()
 
-# Visual Studio does not use CMAKE_CXX_COMPILER_LAUNCHER. As in quasardb,
-# invoke ccache as cl.exe and give MSBuild one source per invocation.
-if(CMAKE_GENERATOR MATCHES "Visual Studio" AND DEFINED ENV{QDB_WHEEL_CCACHE})
-  set(ccache_dir "${CMAKE_BINARY_DIR}/ccache")
-  configure_file("$ENV{QDB_WHEEL_CCACHE}" "${ccache_dir}/cl.exe" COPYONLY)
-  list(APPEND CMAKE_VS_GLOBALS
-    "CLToolExe=cl.exe"
-    "CLToolPath=${ccache_dir}"
-    "ObjectFileName=$(IntDir)%(Filename).obj"
-    "UseMultiToolTask=true")
-endif()
-
 # step 3: build
 pybind11_add_module(
   quasardb

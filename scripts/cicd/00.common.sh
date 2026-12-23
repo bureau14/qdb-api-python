@@ -26,6 +26,9 @@ build_wheel() (
     export CCACHE_NAMESPACE="qdb-api-python-$PYTHON_VERSION-$CMAKE_BUILD_TYPE"
     case "$(uname)" in
         MINGW*)
+            # MSBuild batches sources. Ninja gives ccache one invocation per object.
+            export CMAKE_GENERATOR="Ninja Multi-Config"
+            export CMAKE_CXX_COMPILER_LAUNCHER="$(cygpath -m "$launcher")"
             launcher="$(cygpath -u "$launcher")"
             export CCACHE_BASEDIR="$(cygpath -m "$root")"
             export CCACHE_STATSLOG="$(cygpath -m "$CCACHE_STATSLOG")"

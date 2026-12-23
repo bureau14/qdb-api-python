@@ -107,11 +107,13 @@ class CMakeBuild(build_ext):
             cmake_args += [
                 "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY_{}={}".format(cfg.upper(), extdir)
             ]
-            cmake_args += ["-T", "host=x64"]
-            if sys.maxsize > 2**32:
-                cmake_args += ["-A", "x64"]
-            else:
-                cmake_args += ["-A", "Win32"]
+            # Ninja inherits the architecture from the Visual Studio developer shell.
+            if not os.environ.get("CMAKE_GENERATOR", "").startswith("Ninja"):
+                cmake_args += ["-T", "host=x64"]
+                if sys.maxsize > 2**32:
+                    cmake_args += ["-A", "x64"]
+                else:
+                    cmake_args += ["-A", "Win32"]
         #    build_args += ['--', '/m']
         elif platform.system() == "Linux":
             build_args += ["-j"]

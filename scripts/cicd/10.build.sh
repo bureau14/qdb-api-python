@@ -11,6 +11,10 @@ set -e -u -x
 
 PYTHON="${PYTHON_CMD:-python3}"
 
+if [[ -n "${QDB_WHEEL_CCACHE:-}" && "$(uname)" == MINGW* ]]; then
+    source "${SCRIPT_DIR}/windows-env.sh"
+fi
+
 # Now use a virtualenv to run the tests. If the virtualenv already exists, we remove
 # it to ensure a clean install.
 ${PYTHON} -m venv --clear ${SCRIPT_DIR}/../../.env/
