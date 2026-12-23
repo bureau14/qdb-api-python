@@ -67,6 +67,7 @@ steps:
     commands:
       - echo \"+++ Start Services\"
       - bash scripts/tests/setup/start-services.sh
+      - bash scripts/tests/rest-setup/start-services.sh
       - echo \"+++ Run Tests\"
       - bash scripts/cicd/20.test.sh
       - echo \"+++ Run build\"
@@ -85,6 +86,11 @@ steps:
                   - "*-c-api.tar.zst!*"
                   - "*-server.tar.zst!*"
                   - "*-utils.tar.zst!*"
+              - project_id: qdb-api-rest
+                output-dir: qdb
+                extract: true
+                files:
+                  - "*-rest.*"
           upload:
             files:
               - "dist/quasardb-*.whl"
