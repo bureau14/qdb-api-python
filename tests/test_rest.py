@@ -818,7 +818,7 @@ def test_rest_ipc_preserves_explicit_validity():
             np.array(["NaT", "2026-01-01"], dtype="datetime64[ns]"), mask=[False, True]
         ),
     ]
-    (body,) = rest._row_bodies("sample", index, columns, schema)
+    (body,) = rest._iter_arrow_requests("sample", index, columns, schema)
     batch = pa.ipc.open_stream(body).read_next_batch()
     assert batch.column(0).to_pylist() == ["sample", "sample"]
     assert np.isnan(batch.column(2)[0].as_py())
@@ -865,8 +865,8 @@ def test_rest_writer_checks_single_text_row_against_encoded_size(monkeypatch):
 
     # The four-byte estimate exceeds the cap, but this character takes two bytes.
     value = "é" * 1100
-    (body,) = rest._row_bodies("t", index, [np.ma.array([value])], schema)
+    (body,) = rest._iter_arrow_requests("t", index, [np.ma.array([value])], schema)
     assert pa.ipc.open_stream(body).read_all()["text"].to_pylist() == [value]
 
     with pytest.raises(quasardb.InvalidArgumentError, match="A single row exceeds"):
-        list(rest._row_bodies("t", index, [np.ma.array([value * 2])], schema))
+        list(rest._iter_arrow_requests("t", index, [np.ma.array([value * 2])], schema))

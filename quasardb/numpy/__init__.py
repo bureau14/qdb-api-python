@@ -145,8 +145,7 @@ class InvalidDataCardinalityError(ValueError):
 
 
 # Based on QuasarDB column types, which dtype do we accept?
-# First entry will always be the 'preferred' dtype, other ones
-# those that we can natively convert in native code.
+# The first dtype is the default for inference.
 _ctype_to_dtype: Dict[quasardb.ColumnType, List[DType]] = {
     quasardb.ColumnType.String: [np.dtype("U")],
     quasardb.ColumnType.Symbol: [np.dtype("U")],
@@ -157,16 +156,36 @@ _ctype_to_dtype: Dict[quasardb.ColumnType, List[DType]] = {
 }
 
 
-def _best_dtype_for_ctype(ctype: quasardb.ColumnType) -> DType:
-    """
-    Returns the 'best' DType for a certain column type. For example, for blobs, even
-    though we accept py::bytes, prefer bytestrings (as they are faster to read in c++).
-    """
-    possible_dtypes = _ctype_to_dtype[ctype]
-    assert len(possible_dtypes) > 0
+# Arrow accepts variable-length values directly. Fixed-width NumPy strings
+# pad every row to the longest value and lose trailing NUL bytes in blobs.
+_rest_dtypes = {
+    **_ctype_to_dtype,
+    quasardb.ColumnType.String: [np.dtype("O"), np.dtype("U")],
+    quasardb.ColumnType.Symbol: [np.dtype("O"), np.dtype("U")],
+    quasardb.ColumnType.Blob: [np.dtype("O"), np.dtype("S")],
+}
 
-    # By convention, the first entry is the preferred one
-    return possible_dtypes[0]
+
+def _best_dtype_for_ctype(
+    ctype: quasardb.ColumnType,
+    values: Any,
+    write_dtypes: Dict[quasardb.ColumnType, List[DType]],
+) -> DType:
+    """Choose the NumPy dtype for a column when the caller omits it.
+
+    The native writer reads fixed-width blobs faster. REST uses object
+    arrays to avoid padding text and blobs. It keeps existing fixed-width
+    arrays to estimate size from nbytes without scanning each value.
+    """
+    accepted = write_dtypes[ctype]
+    if (
+        isinstance(values, np.ndarray)
+        and values.dtype.kind in "SU"
+        and _dtype_found(values.dtype, accepted)
+    ):
+        return values.dtype
+
+    return accepted[0]
 
 
 def _coerce_dtype(
@@ -224,7 +243,10 @@ def _coerce_dtype(
 
 
 def _add_desired_dtypes(
-    dtype: List[Optional[DType]], columns: List[Tuple[str, quasardb.ColumnType]]
+    dtype: List[Optional[DType]],
+    columns: List[Tuple[str, quasardb.ColumnType]],
+    data: List[Any],
+    write_dtypes: Dict[quasardb.ColumnType, List[DType]],
 ) -> List[Optional[DType]]:
     """
     When infer_types=True, this function sets the 'desired' dtype for each of the columns.
@@ -237,9 +259,9 @@ def _add_desired_dtypes(
         # No dtype explicitly provided by the user, otherwise we don't touch it
         if dtype[i] is None:
             (cname, ctype) = columns[i]
-            dtype_ = _best_dtype_for_ctype(ctype)
+            dtype_ = _best_dtype_for_ctype(ctype, data[i], write_dtypes)
             logger.debug(
-                "using default dtype '%s' for column '%s' with type %s",
+                "using inferred dtype '%s' for column '%s' with type %s",
                 dtype_,
                 cname,
                 ctype,
@@ -302,12 +324,14 @@ def _dtype_found(needle: DType, haystack: List[DType]) -> bool:
 
 
 def _validate_dtypes(
-    data: List[Any], columns: List[Tuple[str, quasardb.ColumnType]]
+    data: List[Any],
+    columns: List[Tuple[str, quasardb.ColumnType]],
+    write_dtypes: Dict[quasardb.ColumnType, List[DType]],
 ) -> None:
     errors = list()
 
     for data_, (cname, ctype) in zip(data, columns):
-        expected_ = _ctype_to_dtype[ctype]
+        expected_ = write_dtypes[ctype]
 
         logger.debug("data_.dtype = %s, expected_ = %s", data_.dtype, expected_)
 
@@ -482,6 +506,7 @@ def _probe_length(
 def _ensure_list(
     xs: Union[List[Any], Dict[Any, Any], NDArrayAny],
     cinfos: List[Tuple[str, quasardb.ColumnType]],
+    write_dtypes: Dict[quasardb.ColumnType, List[DType]],
 ) -> List[Any]:
     """
     If input data is a dict, ensures it's converted to a list with the correct
@@ -521,7 +546,8 @@ def _ensure_list(
         if cname in xs:
             xs_ = xs[cname]
         else:
-            xs_ = ma.masked_all(n, dtype=_best_dtype_for_ctype(ctype))
+            dtype = _best_dtype_for_ctype(ctype, None, write_dtypes)
+            xs_ = ma.masked_all(n, dtype=dtype)
 
         ret.append(xs_)
 
@@ -850,9 +876,10 @@ def write_arrays(
       Defaults to 'drop'.
 
     infer_types: optional bool
-      If true, will attemp to convert types from Python to QuasarDB natives types if
-      the provided dataframe has incompatible types. For example, a dataframe with integers
-      will automatically convert these to doubles if the QuasarDB table expects it.
+      Convert input columns to the destination types, such as integers to doubles.
+      REST inference keeps NumPy Unicode arrays for strings and symbols and byte
+      string arrays for blobs. It uses object arrays for variable-length values
+      to avoid padding and preserve trailing NUL bytes in Python bytes objects.
 
       Defaults to True. For production use cases where you want to avoid implicit conversions,
       we recommend setting this to False.
@@ -978,6 +1005,7 @@ def write_arrays(
         writer = cluster.writer()
 
     native_writer = isinstance(writer, Writer)
+    write_dtypes = _ctype_to_dtype if native_writer else _rest_dtypes
     if native_writer:
         push_data = quasardb.WriterData()
     else:
@@ -1020,13 +1048,13 @@ def write_arrays(
 
         assert index_ is not None
 
-        if infer_types is True:
-            dtype_ = _add_desired_dtypes(dtype_, cinfos)
-
-        data_ = _ensure_list(data_, cinfos)
+        data_ = _ensure_list(data_, cinfos, write_dtypes)
 
         if len(data_) != len(cinfos):
             raise InvalidDataCardinalityError(data_, cinfos)
+
+        if infer_types is True:
+            dtype_ = _add_desired_dtypes(dtype_, cinfos, data_, write_dtypes)
 
         data_ = ensure_ma(data_, dtype=dtype_)
         assert isinstance(data_, list)
@@ -1035,7 +1063,7 @@ def write_arrays(
         # Just some additional friendly information about incorrect dtypes, we'd
         # prefer to have this information thrown from Python instead of native
         # code as it generally makes for somewhat better error context.
-        _validate_dtypes(data_, cinfos)
+        _validate_dtypes(data_, cinfos, write_dtypes)
 
         deduplicate = _coerce_deduplicate(deduplicate, deduplication_mode, cinfos)
 

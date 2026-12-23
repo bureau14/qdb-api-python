@@ -422,7 +422,7 @@ class RestCluster(_RestConnection):
         self._require_open()
         return RestWriter(self)
 
-    def _ingest(self, request: Dict[str, Any]) -> bytes:
+    def _send_request(self, request: Dict[str, Any]) -> bytes:
         """Consume the response before the request context closes it."""
         self._require_open()
         with self._client.stream(**request, auth=self._auth) as response:
@@ -593,7 +593,7 @@ class AsyncRestCluster(_RestConnection):
         self._require_open()
         return AsyncRestWriter(self)
 
-    async def _ingest(self, request: Dict[str, Any]) -> bytes:
+    async def _send_request(self, request: Dict[str, Any]) -> bytes:
         """Consume the response before the request context closes it."""
         self._require_open()
         assert self._client is not None
@@ -730,7 +730,7 @@ class RestTable(_RestTable):
         self._cluster._require_open()
         with self._schema_lock:
             if self._columns is None:
-                self._cache_schema(self._cluster._ingest(self._schema_request()))
+                self._cache_schema(self._cluster._send_request(self._schema_request()))
             return [ColumnInfo(*column) for column in self._columns]
 
     def create(
@@ -741,7 +741,7 @@ class RestTable(_RestTable):
         """Create the table, raising AliasAlreadyExistsError on a conflict."""
         self._cluster._require_open()
         with self._schema_lock:
-            self._cluster._ingest(self._create_request(columns, shard_size))
+            self._cluster._send_request(self._create_request(columns, shard_size))
             # Another client may have dropped the table since our last lookup.
             # After a successful create, reload the new schema on first use.
             self._columns = None
@@ -759,7 +759,9 @@ class AsyncRestTable(_RestTable):
         self._cluster._require_open()
         async with self._schema_lock:
             if self._columns is None:
-                self._cache_schema(await self._cluster._ingest(self._schema_request()))
+                self._cache_schema(
+                    await self._cluster._send_request(self._schema_request())
+                )
             return [ColumnInfo(*column) for column in self._columns]
 
     async def create_async(
@@ -770,7 +772,7 @@ class AsyncRestTable(_RestTable):
         """Create the table, raising AliasAlreadyExistsError on a conflict."""
         self._cluster._require_open()
         async with self._schema_lock:
-            await self._cluster._ingest(self._create_request(columns, shard_size))
+            await self._cluster._send_request(self._create_request(columns, shard_size))
             # Another client may have dropped the table since our last lookup.
             # After a successful create, reload the new schema on first use.
             self._columns = None
@@ -927,8 +929,8 @@ class RestWriter(_RestWriter):
                 table.list_columns(), push_mode, deduplicate, deduplication_mode
             )
             # 3. Send the batches in order.
-            for body in _row_bodies(table.get_name(), index, columns, schema):
-                self._cluster._ingest(dict(request, content=body))
+            for body in _iter_arrow_requests(table.get_name(), index, columns, schema):
+                self._cluster._send_request(dict(request, content=body))
 
 
 class AsyncRestWriter(_RestWriter):
@@ -983,11 +985,11 @@ class AsyncRestWriter(_RestWriter):
                 deduplication_mode,
             )
             # 3. Send the batches in order.
-            for body in _row_bodies(table.get_name(), index, columns, schema):
-                await self._cluster._ingest(dict(request, content=body))
+            for body in _iter_arrow_requests(table.get_name(), index, columns, schema):
+                await self._cluster._send_request(dict(request, content=body))
 
 
-def _row_bodies(
+def _iter_arrow_requests(
     name: str,
     index: NDArrayTime,
     columns: List[MaskedArrayAny],
@@ -999,8 +1001,8 @@ def _row_bodies(
     # Arrow copies each string or blob, even when rows share one object.
     # Split large payloads before allocating those buffers. For a single row,
     # only the encoded size can tell us whether it fits.
-    if len(index) == 1 or _payload_fits(columns):
-        body = _serialize_rows(name, index, columns, schema)
+    if len(index) == 1 or _estimated_payload_fits(columns):
+        body = _encode_arrow_batch(name, index, columns, schema)
         if body is not None:
             yield body
             return
@@ -1009,23 +1011,20 @@ def _row_bodies(
 
     midpoint = len(index) // 2
     for rows in (slice(0, midpoint), slice(midpoint, None)):
-        yield from _row_bodies(
+        yield from _iter_arrow_requests(
             name, index[rows], [column[rows] for column in columns], schema
         )
 
 
-def _payload_fits(columns: List[MaskedArrayAny]) -> bool:
+def _estimated_payload_fits(columns: List[MaskedArrayAny]) -> bool:
     """Estimate variable-length payload bytes before Arrow conversion."""
-    # Scanning every string roughly doubled write time for 100k short strings.
-    # NumPy's fixed-width storage bounds the payload without visiting each row.
-    # Object arrays count only pointers, so inspect their unmasked values.
     remaining = _max_rows_body_bytes
     for column in columns:
         if column.dtype.kind in "SU":
             # NumPy reserves four bytes per Unicode code point, enough for UTF-8.
             remaining -= column.nbytes
         elif column.dtype.kind == "O":
-            # With inference disabled, Arrow accepts both text and buffers as blobs.
+            # For object arrays, nbytes counts pointers and excludes the values.
             for value in column.compressed():
                 if isinstance(value, (bytes, bytearray)):
                     remaining -= len(value)
@@ -1038,7 +1037,7 @@ def _payload_fits(columns: List[MaskedArrayAny]) -> bool:
     return remaining >= 0
 
 
-def _serialize_rows(
+def _encode_arrow_batch(
     name: str,
     index: NDArrayTime,
     columns: List[MaskedArrayAny],
