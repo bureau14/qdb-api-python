@@ -334,6 +334,15 @@ def _http_error(status: int, body: bytes, *, query: bool, endpoint: str = "") ->
     return Error(message)
 
 
+def _release_write_streams(response: httpx.Response) -> None:
+    """Break HTTPX reference cycles after reading a write acknowledgement."""
+    # A bound stream points back to its response and can retain a 64 MiB
+    # request until cyclic GC runs. The auth flow also reads and closes any
+    # 401 before replay. Preserve the cached contents for response hooks.
+    for part in response.history + [response]:
+        part.stream = httpx.ByteStream(part.content)
+
+
 def _validate_batch_size(batch_size: int) -> None:
     if not isinstance(batch_size, int):
         raise TypeError("batch_size must be an integer")
@@ -428,7 +437,10 @@ class RestCluster(_RestConnection):
         with self._client.stream(**request, auth=self._auth) as response:
             if response.is_success:
                 # A lost acknowledgement leaves the outcome uncertain.
-                return response.read()
+                body = response.read()
+                if request["url"] == "rows":
+                    _release_write_streams(response)
+                return body
             try:
                 body = response.read()
             except (OSError, httpx.HTTPError):
@@ -600,7 +612,10 @@ class AsyncRestCluster(_RestConnection):
         async with self._client.stream(**request, auth=self._auth) as response:
             if response.is_success:
                 # A lost acknowledgement leaves the outcome uncertain.
-                return await response.aread()
+                body = await response.aread()
+                if request["url"] == "rows":
+                    _release_write_streams(response)
+                return body
             try:
                 body = await response.aread()
             except (OSError, httpx.HTTPError):
@@ -939,6 +954,8 @@ class RestWriter(_RestWriter):
             # 3. Send the batches in order.
             for body in _iter_arrow_requests(table.get_name(), index, columns, schema):
                 self._cluster._send_request(dict(request, content=body))
+                # Drop the loop's reference before the iterator encodes the next body.
+                del body
 
 
 class AsyncRestWriter(_RestWriter):
@@ -995,6 +1012,8 @@ class AsyncRestWriter(_RestWriter):
             # 3. Send the batches in order.
             for body in _iter_arrow_requests(table.get_name(), index, columns, schema):
                 await self._cluster._send_request(dict(request, content=body))
+                # Drop the loop's reference before the iterator encodes the next body.
+                del body
 
 
 def _iter_arrow_requests(
@@ -1031,18 +1050,23 @@ def _estimated_payload_fits(columns: List[MaskedArrayAny]) -> bool:
         if column.dtype.kind in "SU":
             # NumPy reserves four bytes per Unicode code point, enough for UTF-8.
             remaining -= column.nbytes
+            if remaining < 0:
+                return False
         elif column.dtype.kind == "O":
-            # For object arrays, nbytes counts pointers and excludes the values.
-            for value in column.compressed():
-                if isinstance(value, (bytes, bytearray)):
-                    remaining -= len(value)
-                elif isinstance(value, str):
-                    remaining -= 4 * len(value)
-                elif isinstance(value, memoryview):
-                    remaining -= value.nbytes
-                if remaining < 0:
-                    return False
-    return remaining >= 0
+            # nbytes counts only pointers. Scan the values in blocks so
+            # compressed() copies at most 32 KiB of pointers on 64-bit hosts.
+            block_size = 4096
+            for start in range(0, len(column), block_size):
+                for value in column[start : start + block_size].compressed():
+                    if isinstance(value, (bytes, bytearray)):
+                        remaining -= len(value)
+                    elif isinstance(value, str):
+                        remaining -= 4 * len(value)
+                    elif isinstance(value, memoryview):
+                        remaining -= value.nbytes
+                    if remaining < 0:
+                        return False
+    return True
 
 
 def _encode_arrow_batch(
@@ -1091,15 +1115,18 @@ def _encode_arrow_batch(
     if pa.ipc.get_record_batch_size(batch) > _max_rows_body_bytes:
         return None
 
-    # 3. Check the complete stream.
-    with pa.BufferOutputStream() as output:
+    # 3. Closing the writer adds the end marker. The record batch size
+    # excludes both that marker and the schema.
+    # Calling to_pybytes() on the buffer returned by Arrow's BufferOutputStream
+    # copies the entire IPC stream while the original buffer is still alive.
+    # On CPython, BytesIO.getvalue() can share its buffer with the immutable
+    # bytes HTTPX needs to replay the request after a 401.
+    with io.BytesIO() as output:
         with pa.ipc.new_stream(output, schema) as stream:
             stream.write_batch(batch)
-        body = output.getvalue()
-    # Copy to immutable bytes so HTTPX can replay the body after a 401 even
-    # after the Arrow output stream closes. The batch size omits the stream
-    # schema and end marker.
-    return body.to_pybytes() if body.size <= _max_rows_body_bytes else None
+        if output.tell() > _max_rows_body_bytes:
+            return None
+        return output.getvalue()
 
 
 _fixed_width_dtypes = {pa.int64(): np.dtype("int64"), pa.float64(): np.dtype("float64")}
