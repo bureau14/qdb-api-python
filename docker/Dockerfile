@@ -9,19 +9,10 @@ FROM ${BUILDER_IMAGE} AS toolchain
 
 FROM quay.io/pypa/$PLATFORM:${TAG}
 
-# Use the standalone binary for each manylinux architecture without changing
-# the runtime libraries against which the extension is linked.
-ARG ARCH
-RUN case "$ARCH" in \
-      x86_64) sha=fd8e69ccb112308b60e4d2af96dab4f862f92118d115a10510bd6bfd8f52285b ;; \
-      aarch64) sha=d8b20d0a43eba8c22b83c6a22ab5f752493f9daf510fc5c1439231ec622b36fb ;; \
-      *) exit 1 ;; \
-    esac && \
-    name="ccache-4.14.4-linux-$ARCH-musl-static" && \
-    curl -fsSL --retry 3 "https://github.com/ccache/ccache/releases/download/v4.14.4/$name.tar.xz" -o /tmp/ccache.tar.xz && \
-    echo "$sha  /tmp/ccache.tar.xz" | sha256sum -c - && \
-    tar -xJf /tmp/ccache.tar.xz -C /usr/local/bin --strip-components=1 "$name/ccache" && \
-    rm /tmp/ccache.tar.xz && /usr/local/bin/ccache --version
+# The agent builder installs ccache from the Buildkite S3 mirror. Check it
+# against manylinux's runtime before adding Python-specific layers.
+COPY --from=toolchain /usr/local/bin/ccache /usr/local/bin/ccache
+RUN /usr/local/bin/ccache --version
 
 ARG PYTHON_VERSION
 
