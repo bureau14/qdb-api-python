@@ -27,6 +27,8 @@ build_wheel() (
         MINGW*)
             # MSBuild batches sources. Ninja gives ccache one invocation per object.
             export CMAKE_GENERATOR="Ninja Multi-Config"
+            # Identical cl.exe binaries have different installation timestamps across agents.
+            export CCACHE_COMPILERCHECK=content
             CMAKE_CXX_COMPILER_LAUNCHER="$(cygpath -m "$CMAKE_CXX_COMPILER_LAUNCHER")"
             launcher="$(cygpath -u "$launcher")"
             CCACHE_BASEDIR="$(cygpath -m "$CCACHE_BASEDIR")"
