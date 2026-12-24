@@ -17,5 +17,6 @@ find "build/debug-$phase" -iname '*logger.cpp.obj*ccache-input*' -print | while 
         sed '/=== PREPROCESSOR/,$d' "$f" | head -100
     fi
 done
+grep 'Command line:' "$log" | grep -Ei 'TryCompile|CMakeScratch' | grep -oE '/Z[iI7]' | sort | uniq -c
 grep 'Result: ' "$log" | sed 's/.*Result: //' | sort | uniq -c
 exit 0

@@ -12,7 +12,7 @@ steps:
         platform: [windows-amd64-core2]
         build_type: [Release, Debug]
         py: ["3.12"]
-        replica: ["1", "2", "3"]
+        replica: ["1"]
     env:
       QDB_COMPILER_LAUNCHER: $$QDB_CICD_AGENT_CCACHE
       PYTHON_CMD: $$QDB_CICD_AGENT_PYTHON_312_64_EXE
