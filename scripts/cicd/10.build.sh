@@ -12,7 +12,7 @@ set -e -u -x
 PYTHON="${PYTHON_CMD:-python3}"
 
 if [[ -n "${QDB_COMPILER_LAUNCHER:-}" && "$(uname)" == MINGW* ]]; then
-    source "${SCRIPT_DIR}/windows-env.sh"
+    source "${SCRIPT_DIR}/05.windows-env.sh"
 fi
 
 # Now use a virtualenv to run the tests. If the virtualenv already exists, we remove

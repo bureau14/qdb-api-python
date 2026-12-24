@@ -10,7 +10,7 @@ set -u -x
 
 PYTHON="${PYTHON_CMD:-python3}"
 
-source "${SCRIPT_DIR}/windows-env.sh"
+source "${SCRIPT_DIR}/05.windows-env.sh"
 
 # No more errors should occur after here
 set -e -o pipefail
