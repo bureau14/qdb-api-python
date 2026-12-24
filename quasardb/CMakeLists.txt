@@ -1,4 +1,12 @@
 cmake_minimum_required(VERSION 3.9.4)
+
+# CMP0141 must be set before project() enables the MSVC ABI.
+if(POLICY CMP0141 AND CMAKE_HOST_WIN32 AND NOT "$ENV{QDB_COMPILER_LAUNCHER}" STREQUAL "")
+  cmake_policy(SET CMP0141 NEW)
+  # ccache supports embedded debug information (/Z7), not compiler PDBs (/Zi).
+  set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
+endif()
+
 project(quasardb)
 set(CMAKE_EXPORT_COMPILE_COMMANDS TRUE)
 set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
@@ -187,6 +195,17 @@ endif()
 #
 ###
 
+# Normalize checkout paths for the ccache-enabled CI wheel builds.
+if(DEFINED ENV{QDB_COMPILER_LAUNCHER} AND NOT "$ENV{CCACHE_BASEDIR}" STREQUAL ""
+   AND (CLANG OR GNU) AND NOT CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-ffile-prefix-map=$ENV{CCACHE_BASEDIR}=.>")
+  if(CLANG)
+    add_compile_options(
+      "$<$<COMPILE_LANGUAGE:CXX>:-ffile-compilation-dir=.>"
+      "$<$<COMPILE_LANGUAGE:CXX>:-Wdate-time>")
+  endif()
+endif()
+
 if(CLANG OR GNU)
   if(CLANG AND NOT APPLE)
     # Clang + Ninja eats colors
@@ -250,8 +269,6 @@ elseif (MSVC)
     /EHa
     /GR
     /GF
-
-    $<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:/Zi> # Produces a program database (PDB) that contains type information and symbolic debugging information for use with the debugger
 
     # Debug: Turns off all optimizations in the program and speeds compilation.
     # Non-debug: Selects full optimization.
@@ -472,7 +489,9 @@ pybind11_add_module(
   ${QDB_FILES}
   ${QDB_TEST_FILES})
 
-target_compile_definitions(quasardb PUBLIC QDB_PY_VERSION="${QDB_PY_VERSION}" QDB_GIT_HASH="${QDB_GIT_HASH}")
+target_compile_definitions(quasardb PUBLIC QDB_PY_VERSION="${QDB_PY_VERSION}")
+# Only properties.cpp includes version.hpp. Keep other cache keys stable across commits.
+set_property(SOURCE properties.cpp APPEND PROPERTY COMPILE_DEFINITIONS QDB_GIT_HASH="${QDB_GIT_HASH}")
 if(QDB_LINK_STATIC_LIB)
   # libqdb_api.a bundles every QuasarDB dependency (rocksdb, tbb, arrow, ...);
   # only the C runtime and the C++ runtime are left for the final link. The

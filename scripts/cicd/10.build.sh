@@ -3,6 +3,7 @@
 SCRIPT_DIR="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
 
 source ${SCRIPT_DIR}/00.common.sh
+source "${SCRIPT_DIR}/08.build-wheel.sh"
 
 git config --global --add safe.directory '*'
 
@@ -10,6 +11,10 @@ git config --global --add safe.directory '*'
 set -e -u -x
 
 PYTHON="${PYTHON_CMD:-python3}"
+
+if [[ -n "${QDB_COMPILER_LAUNCHER:-}" ]]; then
+    source "${SCRIPT_DIR}/05.windows-env.sh"
+fi
 
 # Now use a virtualenv to run the tests. If the virtualenv already exists, we remove
 # it to ensure a clean install.
@@ -71,7 +76,7 @@ ${VENV_PYTHON} -m pip install -r dev-requirements.txt
 export DISTUTILS_DEBUG=1
 export QDB_TESTS_ENABLED=OFF
 
-${VENV_PYTHON} -m build -w
+build_wheel
 
 for whl in dist/*.whl; do
     relabel_wheel "$whl"
