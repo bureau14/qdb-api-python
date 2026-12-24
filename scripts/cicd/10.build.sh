@@ -11,7 +11,7 @@ set -e -u -x
 
 PYTHON="${PYTHON_CMD:-python3}"
 
-if [[ -n "${QDB_WHEEL_CCACHE:-}" && "$(uname)" == MINGW* ]]; then
+if [[ -n "${QDB_COMPILER_LAUNCHER:-}" && "$(uname)" == MINGW* ]]; then
     source "${SCRIPT_DIR}/windows-env.sh"
 fi
 

@@ -23,11 +23,11 @@ steps:
           container: { compose: docker/docker-compose.yml, run: pypa }
           env:
             PYTHON_CMD: python3
-            QDB_WHEEL_CCACHE: /usr/local/bin/ccache
+            QDB_COMPILER_LAUNCHER: /usr/local/bin/ccache
             CMAKE_C_COMPILER: /usr/local/gcc16/bin/gcc
             CMAKE_CXX_COMPILER: /usr/local/gcc16/bin/g++
         - with: { os: [macos, windows] }
-          env: { QDB_WHEEL_CCACHE: $$QDB_CICD_AGENT_CCACHE }
+          env: { QDB_COMPILER_LAUNCHER: $$QDB_CICD_AGENT_CCACHE }
         # Elsewhere the agent has one interpreter per version, and names each in a
         # variable of its own. The build scripts create their virtualenv and wheel
         # with PYTHON_CMD, so its version sets the wheel's Python tags.

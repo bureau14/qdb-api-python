@@ -7,14 +7,14 @@ fi
 
 # Build each wheel with its own counters, even on agents shared by multiple jobs.
 build_wheel() (
-    if [[ -z "${QDB_WHEEL_CCACHE:-}" ]]; then
+    if [[ -z "${QDB_COMPILER_LAUNCHER:-}" ]]; then
         "$VENV_PYTHON" -m build -w
         exit
     fi
 
     local root launcher phase
     root="$(pwd -P)"
-    launcher="$QDB_WHEEL_CCACHE"
+    launcher="$QDB_COMPILER_LAUNCHER"
     phase=package
     if [[ "$QDB_TESTS_ENABLED" == ON ]]; then
         phase=test
