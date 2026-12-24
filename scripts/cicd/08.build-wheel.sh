@@ -39,8 +39,16 @@ build_wheel() (
 
     : > "build/ccache-$phase.stats"
     echo "--- Build $phase wheel"
+    export CCACHE_LOGFILE="$CCACHE_BASEDIR/build/trace-$phase.log"
+    export CCACHE_DEBUG=1
+    export CCACHE_DEBUGDIR="$CCACHE_BASEDIR/build/debug-$phase"
+    "$launcher" --version
+    "$launcher" --show-config | grep -E 'compiler_check|base_dir|hash_dir|sloppiness|namespace|direct_mode|depend_mode|cache_dir'
+    stat -c '%s %Y %n' "$(command -v cl.exe)"
+    sha256sum "$(command -v cl.exe)"
     local start=$SECONDS
     "$VENV_PYTHON" -m build -w
     echo "--- ccache $phase wheel ($((SECONDS - start))s)"
-    "$launcher" --show-log-stats --verbose
+    "$launcher" --show-log-stats --verbose | tee "build/summary-$phase.txt"
+    bash scripts/cicd/trace-ccache.sh "$phase"
 )
