@@ -1,4 +1,12 @@
 cmake_minimum_required(VERSION 3.9.4)
+
+# CMP0141 must be set before project() enables the MSVC ABI.
+if(POLICY CMP0141 AND CMAKE_HOST_WIN32 AND NOT "$ENV{QDB_COMPILER_LAUNCHER}" STREQUAL "")
+  cmake_policy(SET CMP0141 NEW)
+  # ccache supports embedded debug information (/Z7), not compiler PDBs (/Zi).
+  set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
+endif()
+
 project(quasardb)
 set(CMAKE_EXPORT_COMPILE_COMMANDS TRUE)
 set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
@@ -261,8 +269,6 @@ elseif (MSVC)
     /EHa
     /GR
     /GF
-
-    $<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:/Zi> # Produces a program database (PDB) that contains type information and symbolic debugging information for use with the debugger
 
     # Debug: Turns off all optimizations in the program and speeds compilation.
     # Non-debug: Selects full optimization.
