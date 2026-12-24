@@ -19,17 +19,20 @@ build_wheel() (
     export CCACHE_BASEDIR="$root"
     export CCACHE_STATSLOG="$root/build/ccache-$phase.stats"
     export CCACHE_NAMESPACE="qdb-api-python-$PYTHON_VERSION-$CMAKE_BUILD_TYPE"
+    SOURCE_DATE_EPOCH=$(git log -1 --format=%ct "${BUILDKITE_COMMIT:-HEAD}")
+    export SOURCE_DATE_EPOCH
+    export CMAKE_CXX_COMPILER_LAUNCHER="$launcher"
+
     case "$(uname)" in
         MINGW*)
             # MSBuild batches sources. Ninja gives ccache one invocation per object.
             export CMAKE_GENERATOR="Ninja Multi-Config"
-            export CMAKE_CXX_COMPILER_LAUNCHER="$(cygpath -m "$launcher")"
+            CMAKE_CXX_COMPILER_LAUNCHER="$(cygpath -m "$CMAKE_CXX_COMPILER_LAUNCHER")"
             launcher="$(cygpath -u "$launcher")"
-            export CCACHE_BASEDIR="$(cygpath -m "$root")"
-            export CCACHE_STATSLOG="$(cygpath -m "$CCACHE_STATSLOG")"
+            CCACHE_BASEDIR="$(cygpath -m "$CCACHE_BASEDIR")"
+            CCACHE_STATSLOG="$(cygpath -m "$CCACHE_STATSLOG")"
             ;;
         *)
-            export CMAKE_CXX_COMPILER_LAUNCHER="$launcher"
             export CCACHE_COMPILERCHECK='%compiler% -dumpmachine; %compiler% -dumpversion'
             local flags="-ffile-prefix-map=\"$root\"=."
             if [[ "$(uname)" == Darwin ]]; then
