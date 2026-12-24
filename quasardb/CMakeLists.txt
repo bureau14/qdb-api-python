@@ -187,6 +187,17 @@ endif()
 #
 ###
 
+# Normalize checkout paths for the ccache-enabled CI wheel builds.
+if(DEFINED ENV{QDB_COMPILER_LAUNCHER} AND NOT "$ENV{CCACHE_BASEDIR}" STREQUAL ""
+   AND (CLANG OR GNU) AND NOT CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-ffile-prefix-map=$ENV{CCACHE_BASEDIR}=.>")
+  if(CLANG)
+    add_compile_options(
+      "$<$<COMPILE_LANGUAGE:CXX>:-ffile-compilation-dir=.>"
+      "$<$<COMPILE_LANGUAGE:CXX>:-Wdate-time>")
+  endif()
+endif()
+
 if(CLANG OR GNU)
   if(CLANG AND NOT APPLE)
     # Clang + Ninja eats colors

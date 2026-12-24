@@ -34,11 +34,6 @@ build_wheel() (
             ;;
         *)
             export CCACHE_COMPILERCHECK='%compiler% -dumpmachine; %compiler% -dumpversion'
-            local flags="-ffile-prefix-map=\"$root\"=."
-            if [[ "$(uname)" == Darwin ]]; then
-                flags+=" -ffile-compilation-dir=."
-            fi
-            export CXXFLAGS="$flags ${CXXFLAGS:-}"
             ;;
     esac
 
