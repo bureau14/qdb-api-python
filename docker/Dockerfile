@@ -9,6 +9,11 @@ FROM ${BUILDER_IMAGE} AS toolchain
 
 FROM quay.io/pypa/$PLATFORM:${TAG}
 
+# The agent builder installs ccache from the Buildkite S3 mirror. Check it
+# against manylinux's runtime before adding Python-specific layers.
+COPY --from=toolchain /usr/local/bin/ccache /usr/local/bin/ccache
+RUN /usr/local/bin/ccache --version
+
 ARG PYTHON_VERSION
 
 # On Linux the extension links the static libqdb_api.a, which quasardb-build
