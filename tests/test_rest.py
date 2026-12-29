@@ -741,6 +741,33 @@ class TestRestWriter:
         rest_connection._client.event_hooks["request"].append(requests.append)
         return requests
 
+    @pytest.fixture(params=["sync", "async"])
+    def write_mode(self, request):
+        return request.param
+
+    @pytest.fixture
+    def write_arrays(self, write_mode, rest_connection, cluster_settings, requests):
+        async def record(req):
+            requests.append(req)
+
+        def execute(data, table=None, **options):
+            if write_mode == "sync":
+                return qdbnp.write_arrays(data, rest_connection, table, **options)
+
+            async def run():
+                async with quasardb.AsyncRestCluster(**cluster_settings) as conn:
+                    # Prime the schema before recording requests, as batch does for sync.
+                    target = None
+                    if table is not None:
+                        target = conn.table(table.get_name())
+                        await target.list_columns_async()
+                    conn._client.event_hooks["request"].append(record)
+                    return await qdbnp.write_arrays_async(data, conn, target, **options)
+
+            return asyncio.run(run())
+
+        return execute
+
     @pytest.mark.parametrize(
         "empty_index", [True, False], ids=["missing-time", "missing-value"]
     )
@@ -753,9 +780,17 @@ class TestRestWriter:
         with pytest.raises(quasardb.InvalidArgumentError, match="same length"):
             rest.RestWriterData().append(table, index, [values])
 
-    def test_empty_write_sends_no_request(self, rest_connection, batch, requests):
+    def test_empty_write_sends_no_request(self, write_arrays, batch, requests):
         table, index, values = batch
-        qdbnp.write_arrays([values[:0]], rest_connection, table, index=index[:0])
+        with pytest.raises(quasardb.InvalidArgumentError):
+            write_arrays([])
+        write_arrays([values[:0]], table, index=index[:0])
+        assert not requests
+
+    def test_write_requires_index(self, write_arrays, batch, requests):
+        table, _, values = batch
+        with pytest.raises(RuntimeError, match="Invalid index: no index provided."):
+            write_arrays([values], table)
         assert not requests
 
     @pytest.mark.parametrize(
@@ -766,15 +801,27 @@ class TestRestWriter:
             {"truncate_range": ()},
             {"push_mode": quasardb.WriterPushMode.Truncate},
             {"unsupported": True},
+            {"push_mode": quasardb.WriterPushMode.Fast, "_async": True},
         ],
-        ids=["retries", "write-through", "truncate-range", "truncate", "unknown"],
+        ids=[
+            "retries",
+            "write-through",
+            "truncate-range",
+            "truncate",
+            "unknown",
+            "conflict",
+        ],
     )
     def test_rejects_unsupported_options(
-        self, rest_connection, batch, requests, options
+        self, write_mode, write_arrays, batch, requests, options
     ):
         table, index, values = batch
-        with pytest.raises(quasardb.InvalidArgumentError):
-            qdbnp.write_arrays([values], rest_connection, table, index=index, **options)
+        # Python rejects unknown async keywords before the REST writer checks push_mode.
+        error = quasardb.InvalidArgumentError
+        if write_mode == "async" and options.keys() - {"push_mode"}:
+            error = TypeError
+        with pytest.raises(error):
+            write_arrays([values], table, index=index, **options)
         assert not requests
 
     @pytest.mark.parametrize(
@@ -796,11 +843,9 @@ class TestRestWriter:
             rest_connection.writer().push(data, **options)
         assert not requests
 
-    def test_sends_push_mode(self, rest_connection, batch, requests, push_mode):
+    def test_sends_push_mode(self, write_arrays, batch, requests, push_mode):
         table, index, values = batch
-        qdbnp.write_arrays(
-            [values], rest_connection, table, index=index, push_mode=push_mode
-        )
+        write_arrays([values], table, index=index, push_mode=push_mode)
         assert requests[-1].url.params["push-mode"] == push_mode.name.lower()
 
 

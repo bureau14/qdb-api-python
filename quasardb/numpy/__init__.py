@@ -1123,6 +1123,152 @@ def write_arrays(
     return destinations
 
 
+async def write_arrays_async(
+    data: Any,
+    cluster: quasardb.AsyncRestCluster,
+    table: Optional[WriteTableLike] = None,
+    *,
+    dtype: Optional[
+        Union[DType, Dict[str, Optional[DType]], List[Optional[DType]]]
+    ] = None,
+    index: Optional[NDArrayTime] = None,
+    push_mode: quasardb.WriterPushMode = quasardb.WriterPushMode.Transactional,
+    deduplicate: Union[bool, str, List[str]] = False,
+    deduplication_mode: str = "drop",
+    infer_types: bool = True,
+    writer: Optional[AsyncRestWriter] = None,
+) -> List[AsyncRestTable]:
+    """
+    Write multiple aligned numpy arrays to a table.
+
+    A REST write can span multiple requests. If a later request fails, earlier
+    rows may already be stored.
+
+    Parameters:
+    -----------
+
+    data: Iterable of np.array, or dict-like of str:np.array
+      Numpy arrays to write into the database. Can either be a list of numpy arrays,
+      in which case they are expected to be in the same order as the result of table.list_columns_async(),
+      and an array is provided for each of the columns. Pass an explicit index for this form.
+
+      Alternatively, a dict of key/values may be provided, where the key is expected
+      to be a table column label, and the value is expected to be a np.array. Without an explicit
+      index, include '$timestamp' in the dictionary.
+
+      In all cases, all numpy arrays are expected to be of exactly the same length as the
+      index.
+
+    cluster: quasardb.AsyncRestCluster
+      Active connection to the QuasarDB cluster
+
+    table: quasardb.Table, RestTable, AsyncRestTable or str
+      Either a string or a reference to a QuasarDB Timeseries table object.
+      For example, 'my_table' or cluster.table('my_table') are both valid values.
+
+      Foreign handles identify tables by name on the writing connection.
+      With table=None, pass ordered (table, data) pairs.
+
+    index: optional np.array with dtype datetime64[ns]
+      An explicit index takes precedence over the dictionary's '$timestamp'.
+      Missing both raises RuntimeError.
+
+    dtype: optional dtype, list of dtype, or dict of dtype
+      Optional data type to force. If a single dtype, will force that dtype to all
+      columns. If list-like, will map dtypes to dataframe columns by their offset.
+      If dict-like, will map dtypes to dataframe columns by their label.
+
+      If a dtype for a column is provided in this argument, and infer_types is also
+      True, this argument takes precedence.
+
+    deduplicate: bool or list[str]
+      Enables server-side deduplication of data when it is written into the table.
+      When True, automatically deduplicates rows when all values of a row are identical.
+      When a list of strings is provided, deduplicates only based on the values of
+      these columns.
+
+      Defaults to False.
+
+    deduplication_mode: 'drop' or 'upsert'
+      When `deduplicate` is enabled, decides how deduplication is performed. 'drop' means
+      any newly written duplicates are dropped, where 'upsert' means that the previously
+      written data is updated to reflect the new data.
+
+      Defaults to 'drop'.
+
+    infer_types: optional bool
+      Convert input columns to the destination types, such as integers to doubles.
+      REST inference keeps NumPy Unicode arrays for strings and symbols and byte
+      string arrays for blobs. It uses object arrays for variable-length values
+      to avoid padding and preserve trailing NUL bytes in Python bytes objects.
+
+      Defaults to True. For production use cases where you want to avoid implicit conversions,
+      we recommend setting this to False.
+
+    push_mode: optional quasardb.WriterPushMode
+      The mode used for inserting data. Must be a `WriterPushMode` enumeration item.
+      Available options:
+      * `Async`: Uses asynchronous insertion API where commits are buffered server-side and
+        acknowledged before they are written to disk. If you insert to the same table from
+        multiple processes, setting this to True may improve performance.
+      * `Fast`: Whether to use 'fast push'. If you incrementally add small batches of data to table,
+        you may see better performance if you set this to True.
+      * `Transactional`: REST applies the transaction to each request separately.
+
+      Defaults to `Transactional`. Awaiting the coroutine does not select
+      `WriterPushMode.Async`.
+
+    writer: optional AsyncRestWriter
+      Supply a writer obtained from `cluster.writer()` on the same connection.
+
+    Returns:
+    --------
+    A list of AsyncRestTable handles in input order, even for one table.
+    """
+    _validate_write_connection(cluster, writer, asynchronous=True)
+    pairs, options = _write_options(
+        data,
+        table,
+        push_mode=push_mode,
+        deduplicate=deduplicate,
+        deduplication_mode=deduplication_mode,
+        native=False,
+        kwargs={},
+    )
+    if writer is None:
+        writer = cluster.writer()
+
+    from quasardb.rest import RestWriterData
+
+    batch = RestWriterData()
+    write_dtypes = _rest_dtypes
+
+    # Validate in input order so a bad table stops further lookups before any rows leave.
+    destinations = []
+    n_rows = 0
+    for target, values in pairs:
+        destination = table_cache.resolve(target, cluster)
+        columns = await destination.list_columns_async()
+        n_rows += _stage_arrays(
+            batch,
+            destination,
+            columns,
+            values,
+            index=index,
+            dtype=dtype,
+            infer_types=infer_types,
+            write_dtypes=write_dtypes,
+            options=options,
+        )
+        destinations.append(destination)
+
+    logger.debug("pushing %d rows", n_rows)
+    start = time.time()
+    await writer.push_async(batch, **options)
+    logger.debug("pushed %d rows in %s seconds", n_rows, (time.time() - start))
+    return destinations
+
+
 def _xform_query_results(
     xs: Sequence[Tuple[str, MaskedArrayAny]],
     index: Optional[Union[str, int]],
