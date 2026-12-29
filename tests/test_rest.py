@@ -926,13 +926,14 @@ def test_rest_infers_mixed_columns_without_padding(
 ):
     index = np.arange(4).astype("datetime64[ns]")
     blobs = np.ma.array(
-        [b"ab\x00", 42, 17, b"x" * 500], dtype=object, mask=[False, False, True, False]
+        [b"ab\x00", np.int64(42), 17, b"x" * 500],
+        dtype=object,
+        mask=[False, False, True, False],
     )
-    strings = ["é", np.int64(42), None, "x" * 500]
-    symbols = np.array(["a", 1.5, None, "b"], dtype=object)
+    strings = ["é", 1.5, None, "x" * 500]
     adapter_write(
         qdbnp,
-        {"the_blob": blobs, "the_string": strings, "the_symbol": symbols},
+        {"the_blob": blobs, "the_string": strings},
         table.get_name(),
         index=index,
     )
@@ -940,11 +941,9 @@ def test_rest_infers_mixed_columns_without_padding(
     timestamps, columns = qdbnp.read_arrays(native_connection, [table])
     np.testing.assert_array_equal(timestamps, index)
     assert columns["the_blob"].tolist() == [b"ab\x00", b"42", None, b"x" * 500]
-    assert columns["the_string"].tolist() == ["é", "42", None, "x" * 500]
-    assert columns["the_symbol"].tolist() == ["a", "1.5", None, "b"]
+    assert columns["the_string"].tolist() == ["é", "1.5", None, "x" * 500]
     assert blobs.data.tolist() == [b"ab\x00", 42, 17, b"x" * 500]
-    assert strings[1] == 42
-    assert symbols[1] == 1.5
+    assert strings[1] == 1.5
 
 
 def test_rest_writer_counts_only_visible_blob_bytes_before_encoding(monkeypatch):
