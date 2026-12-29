@@ -357,7 +357,9 @@ def _writer_data(table):
     return RestWriterData()
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 @pytest.mark.parametrize(
     "empty_index", [True, False], ids=["missing-time", "missing-value"]
 )
@@ -380,7 +382,11 @@ async def _push_duplicate_async(cluster_settings, table_name, index, columns, op
         await conn.writer().push_async(data, **options)
 
 
-@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"),
+    security=("insecure",),
+    client_modes=("sync", "async"),
+)
 @pytest.mark.parametrize(
     "options, expected_rows",
     [

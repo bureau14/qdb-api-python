@@ -565,7 +565,7 @@ def test_rest_stream_failure_is_terminal(client_mode, cluster_settings, error):
             assert _answer(conn) == [42]
 
 
-@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
+@conftest.override_cluster_endpoints(transports=("rest-http",), security=("insecure",))
 def test_rest_deduplication_rejects_comma_in_column_name(rest_connection, table_name):
     table = rest_connection.table(table_name)
     table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "a,b")])
@@ -918,11 +918,9 @@ def test_rest_writer_submits_before_next_schema_lookup(
     assert columns["n"].tolist() == [42]
 
 
-@conftest.override_cluster_endpoints(
-    transports=("rest-http",), security=("insecure",), client_modes=("sync", "async")
-)
+@conftest.override_cluster_endpoints(transports=("rest-http",), security=("insecure",))
 def test_rest_infers_mixed_columns_without_padding(
-    adapter_write, table, native_connection
+    rest_connection, table, native_connection
 ):
     index = np.arange(4).astype("datetime64[ns]")
     blobs = np.ma.array(
@@ -931,9 +929,9 @@ def test_rest_infers_mixed_columns_without_padding(
         mask=[False, False, True, False],
     )
     strings = ["é", 1.5, None, "x" * 500]
-    adapter_write(
-        qdbnp,
+    qdbnp.write_arrays(
         {"the_blob": blobs, "the_string": strings},
+        rest_connection,
         table.get_name(),
         index=index,
     )

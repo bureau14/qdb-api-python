@@ -74,28 +74,36 @@ def test_column_info_repr(column_name):
     assert "symbol" in str(symbol)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_list_columns_throws_when_table_does_not_exist(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     with pytest.raises(quasardb.AliasNotFoundError):
         table.list_columns()
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_has_ttl_throws_when_table_does_not_exist(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     with pytest.raises(quasardb.AliasNotFoundError):
         table.has_ttl()
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_get_ttl_throws_when_table_does_not_exist(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     with pytest.raises(quasardb.AliasNotFoundError):
         table.get_ttl()
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_create_without_columns(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     table.create([])
@@ -103,7 +111,9 @@ def test_create_without_columns(qdbd_connection, entry_name):
     assert len(table.list_columns()) == 0
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_create_with_shard_size_less_than_1_millisecond_throws(
     qdbd_connection, entry_name
 ):
@@ -112,14 +122,18 @@ def test_create_with_shard_size_less_than_1_millisecond_throws(
         table.create([], datetime.timedelta(milliseconds=0))
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_create_with_shard_size_of_1_millisecond(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     table.create([], datetime.timedelta(milliseconds=1))
     assert len(table.list_columns()) == 0
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_create_with_shard_size_of_1_day(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     table.create([], datetime.timedelta(hours=24))
@@ -127,7 +141,9 @@ def test_create_with_shard_size_of_1_day(qdbd_connection, entry_name):
     assert table.get_shard_size() == datetime.timedelta(hours=24)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_create_with_shard_size_of_4_weeks(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     table.create([], datetime.timedelta(weeks=4))
@@ -135,7 +151,9 @@ def test_create_with_shard_size_of_4_weeks(qdbd_connection, entry_name):
     assert table.get_shard_size() == datetime.timedelta(weeks=4)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_create_with_shard_size_of_more_than_1_year(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     table.create([], datetime.timedelta(weeks=52))
@@ -143,7 +161,9 @@ def test_create_with_shard_size_of_more_than_1_year(qdbd_connection, entry_name)
     assert table.get_shard_size() == datetime.timedelta(weeks=52)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_has_ttl_returns_false_when_no_ttl_set(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     table.create([])
@@ -151,7 +171,9 @@ def test_has_ttl_returns_false_when_no_ttl_set(qdbd_connection, entry_name):
     assert table.has_ttl() == False
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_get_ttl_returns_zero_when_no_ttl_set(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     table.create([])
@@ -160,7 +182,9 @@ def test_get_ttl_returns_zero_when_no_ttl_set(qdbd_connection, entry_name):
     assert table.get_ttl() == datetime.timedelta(0)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_get_ttl_returns_ttl_when_ttl_set(
     qdbd_connection, native_connection, entry_name, shard_size, ttl
 ):
@@ -177,7 +201,9 @@ def endpoint_table(qdbd_connection, entry_name):
     return conftest._create_table(qdbd_connection, entry_name)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_table_layout(endpoint_table):
     """
     We have hard-coded a certain table layout, this test ensures that this is true.
@@ -197,7 +223,9 @@ def test_table_layout(endpoint_table):
     assert expected == got
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_column_lookup(endpoint_table):
     table = endpoint_table
     assert table.column_index_by_id("the_double") == 0
@@ -237,7 +265,9 @@ def test_column_lookup(endpoint_table):
         table.column_index_by_id()
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_cannot_double_create(endpoint_table, entry_name):
     with pytest.raises(quasardb.AliasAlreadyExistsError):
         endpoint_table.create(
@@ -245,7 +275,9 @@ def test_cannot_double_create(endpoint_table, entry_name):
         )
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_retrieve_metadata_after_recreation(
     qdbd_connection, native_connection, table_name
 ):

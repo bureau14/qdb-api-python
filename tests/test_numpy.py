@@ -47,7 +47,11 @@ def _read_single_column(conn, table, column, *, ranges=None):
 
 
 @conftest.override_cdtypes("native")
-@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"),
+    security=("insecure",),
+    client_modes=("sync", "async"),
+)
 def test_array_read_write_native_dtypes(
     array_with_index_and_table, adapter_write, qdbd_connection, native_connection
 ):
@@ -73,7 +77,11 @@ def test_array_read_write_native_dtypes(
 
 
 @conftest.override_cdtypes("inferrable")
-@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"),
+    security=("insecure",),
+    client_modes=("sync", "async"),
+)
 def test_array_read_write_inferrable_dtypes(
     array_with_index_and_table, adapter_write, native_connection
 ):
@@ -236,13 +244,21 @@ def test_provide_index_as_dict_has_no_side_effects_sc16279(
 ######
 
 
-@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"),
+    security=("insecure",),
+    client_modes=("sync", "async"),
+)
 def test_write_requires_index(adapter_write, table):
     with pytest.raises(RuntimeError, match="Invalid index: no index provided."):
         adapter_write(qdbnp, {"the_int64": np.array([42])}, table)
 
 
-@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"),
+    security=("insecure",),
+    client_modes=("sync", "async"),
+)
 @pytest.mark.parametrize(
     "options,error",
     [
@@ -262,7 +278,9 @@ def test_invalid_deduplication_options(
         adapter_write(qdbnp, [np.array([1])], table, index=index, **options)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 @conftest.override_sparsify("none")
 def test_arrays_deduplicate(
     arrays_with_index_and_table, deduplication_mode, qdbd_connection, native_connection
@@ -640,7 +658,9 @@ def _prepare_query_test(array_with_index_and_table, qdbd_connection):
     return (data, index, col, q)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_query_valid_results(array_with_index_and_table, qdbd_connection):
     (data, index, col, q) = _prepare_query_test(
         array_with_index_and_table, qdbd_connection
@@ -675,7 +695,9 @@ def test_async_rest_adapters_preserve_index_and_nulls_across_batches(
     )
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_query_unknown_index(array_with_index_and_table, qdbd_connection):
     (data, index, col, q) = _prepare_query_test(
         array_with_index_and_table, qdbd_connection
@@ -685,7 +707,9 @@ def test_query_unknown_index(array_with_index_and_table, qdbd_connection):
         qdbnp.query(qdbd_connection, q, index="fooasbsdaog")
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_query_iota_index(array_with_index_and_table, qdbd_connection):
     (data, index, col, q) = _prepare_query_test(
         array_with_index_and_table, qdbd_connection
@@ -700,7 +724,9 @@ def test_query_iota_index(array_with_index_and_table, qdbd_connection):
     assert np.all(idx_ == 1)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 @conftest.override_sparsify("partial")
 def test_query_masked_index(array_with_index_and_table, qdbd_connection):
     (data, index, col, q) = _prepare_query_test(
@@ -741,7 +767,9 @@ def test_query_insert(array_with_index_and_table, qdbd_connection):
     assert len(res) == len(idx)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_regression_sc10919_sc10933(qdbd_connection, table_name, start_date, row_count):
     t = qdbd_connection.table(table_name)
 

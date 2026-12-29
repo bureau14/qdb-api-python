@@ -141,7 +141,11 @@ def test_dataframe_can_read_ranges(
     assert df5.shape[0] == (row_count / 4) * 3
 
 
-@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"),
+    security=("insecure",),
+    client_modes=("sync", "async"),
+)
 def test_write_dataframe(
     adapter_write, df_with_table, qdbd_connection, native_connection
 ):
@@ -283,7 +287,9 @@ def test_write_dataframe_push_truncate(qdbpd_write_fn, qdbd_connection, df_with_
     _assert_df_equal(df1, df2)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_write_dataframe_deduplicate(
     qdbpd_write_fn, qdbd_connection, native_connection, df_with_table, deduplicate
 ):
@@ -338,7 +344,9 @@ def test_write_dataframe_create_table_twice(
     qdbpd_write_fn(df, qdbd_connection, table, create=True)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 @conftest.override_sparsify("none")
 def test_write_dataframe_create_table_with_shard_size(
     qdbpd_write_fn, qdbd_connection, native_connection, gen_df, table_name
@@ -359,7 +367,9 @@ def test_write_dataframe_create_table_with_shard_size(
     _assert_df_equal(df1, df2)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_query(
     qdbpd_write_fn,  # parametrized
     qdbpd_query_fn,  # parametrized
@@ -423,7 +433,9 @@ def test_shuffled_columns(
     qdbpd_write_fn(df, qdbd_connection, t, infer_types=True)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_regression_sc11057(qdbd_connection, native_connection, table_name):
     """
     Our query results (apparently) return datetime64 arrays with a itemsize of 8,
@@ -473,7 +485,9 @@ def test_regression_sc11057(qdbd_connection, native_connection, table_name):
     _assert_df_equal(df_, result)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_regression_sc11084(qdbd_connection, table_name):
     """
     This test validates that, if one array starts with a significant amount of
