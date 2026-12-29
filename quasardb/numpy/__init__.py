@@ -836,6 +836,79 @@ def _validate_write_connection(
     return conn
 
 
+def _write_options(
+    data,
+    table,
+    *,
+    push_mode,
+    deduplicate,
+    deduplication_mode,
+    native,
+    kwargs,
+    _async=False,
+    fast=False,
+    truncate=False,
+    truncate_range=None,
+):
+    """Normalize single-table input and reconcile legacy flags with the push mode."""
+    if table:
+        logger.debug("table explicitly provided, assuming single-table write")
+        data = [(table, data)]
+
+    _type_check(push_mode, "push_mode", target_type=quasardb.WriterPushMode)
+    # Skip this helper and the public NumPy entry point when reporting warnings.
+    deprecation_stacklevel = kwargs.pop("deprecation_stacklevel", 1) + 2
+
+    if isinstance(truncate, tuple):
+        # The legacy tuple supplies both the truncate mode and its range.
+        _kwarg_deprecation_warning(
+            "truncate",
+            truncate,
+            ["push_mode", "truncate_range"],
+            [quasardb.WriterPushMode.Truncate, truncate],
+            deprecation_stacklevel,
+        )
+        truncate_range = truncate_range or truncate
+        truncate = True
+
+    kwarg_to_mode = {
+        # "kwarg": (kwarg_type, kwarg_push_mode, is_deprecated)
+        "fast": (bool, quasardb.WriterPushMode.Fast, True),
+        "_async": (bool, quasardb.WriterPushMode.Async, True),
+        "truncate": (bool, quasardb.WriterPushMode.Truncate, True),
+        "truncate_range": (tuple, quasardb.WriterPushMode.Truncate, False),
+    }
+
+    for kwarg, info in kwarg_to_mode.items():
+        expected_type, mode, deprecated = info
+        kwarg_value = locals()[kwarg]
+        _type_check(kwarg_value, kwarg, target_type=expected_type)
+
+        if kwarg_value:
+            if push_mode and push_mode != mode:
+                raise quasardb.InvalidArgumentError(
+                    f"Found '{kwarg}' in kwargs, but push mode is already set to {push_mode}"
+                )
+            push_mode = mode
+            if deprecated:
+                _kwarg_deprecation_warning(
+                    kwarg, kwarg_value, ["push_mode"], [mode], deprecation_stacklevel
+                )
+
+    if not push_mode:
+        push_mode = quasardb.WriterPushMode.Transactional
+
+    # Preserve writer-specific options such as mock_failures for native retry tests.
+    kwargs.update(
+        push_mode=push_mode,
+        deduplicate=deduplicate,
+        deduplication_mode=deduplication_mode,
+    )
+    if truncate_range or (not native and truncate_range is not None):
+        kwargs["range"] = truncate_range
+    return data, kwargs
+
+
 def write_arrays(
     data: Any,
     cluster: ClusterConnection,
@@ -998,52 +1071,19 @@ def write_arrays(
     # 1. Validate the connection and options.
     connection = _validate_write_connection(cluster, writer, asynchronous=False)
     native_writer = isinstance(connection, Cluster)
-    if table:
-        logger.debug("table explicitly provided, assuming single-table write")
-        data = [(table, data)]
-        table = None
-
-    _type_check(push_mode, "push_mode", target_type=quasardb.WriterPushMode)
-    deprecation_stacklevel = kwargs.pop("deprecation_stacklevel", 1) + 1
-
-    if isinstance(truncate, tuple):
-        # Especial case, truncate might be a tuple indicating the range.
-        _kwarg_deprecation_warning(
-            "truncate",
-            truncate,
-            ["push_mode", "truncate_range"],
-            [quasardb.WriterPushMode.Truncate, truncate],
-            deprecation_stacklevel,
-        )
-        truncate_range = truncate_range or truncate
-        truncate = True
-
-    kwarg_to_mode = {
-        # "kwarg": (kwarg_type, kwarg_push_mode, is_deprecated)
-        "fast": (bool, quasardb.WriterPushMode.Fast, True),
-        "_async": (bool, quasardb.WriterPushMode.Async, True),
-        "truncate": (bool, quasardb.WriterPushMode.Truncate, True),
-        "truncate_range": (tuple, quasardb.WriterPushMode.Truncate, False),
-    }
-
-    for kwarg, info in kwarg_to_mode.items():
-        expected_type, mode, deprecated = info
-        kwarg_value = locals()[kwarg]
-        _type_check(kwarg_value, kwarg, target_type=expected_type)
-
-        if kwarg_value:
-            if push_mode and push_mode != mode:
-                raise quasardb.InvalidArgumentError(
-                    f"Found '{kwarg}' in kwargs, but push mode is already set to {push_mode}"
-                )
-            push_mode = mode
-            if deprecated:
-                _kwarg_deprecation_warning(
-                    kwarg, kwarg_value, ["push_mode"], [mode], deprecation_stacklevel
-                )
-
-    if not push_mode:
-        push_mode = quasardb.WriterPushMode.Transactional
+    pairs, options = _write_options(
+        data,
+        table,
+        push_mode=push_mode,
+        _async=_async,
+        fast=fast,
+        truncate=truncate,
+        truncate_range=truncate_range,
+        deduplicate=deduplicate,
+        deduplication_mode=deduplication_mode,
+        native=native_writer,
+        kwargs=kwargs,
+    )
 
     # 2. Choose a batch container.
     if writer is None:
@@ -1061,7 +1101,7 @@ def write_arrays(
     n_rows = 0
 
     # 3. Prepare the columns in schema order.
-    for table_, data_ in data:
+    for table_, data_ in pairs:
         # Acquire reference to table_ if string is provided
         table_ = table_cache.resolve(table_, cluster)
 
@@ -1109,7 +1149,9 @@ def write_arrays(
         # code as it generally makes for somewhat better error context.
         _validate_dtypes(data_, cinfos, write_dtypes)
 
-        deduplicate = _coerce_deduplicate(deduplicate, deduplication_mode, cinfos)
+        options["deduplicate"] = _coerce_deduplicate(
+            options["deduplicate"], options["deduplication_mode"], cinfos
+        )
 
         # Sanity check
         assert len(data_) == len(cinfos)
@@ -1123,24 +1165,12 @@ def write_arrays(
         ret.append(table_)
 
     # 4. Submit the prepared batch.
-    # Forward extra kwargs to writer.push so callers can pass writer-specific
-    # options such as mock_failures when testing native retry behavior.
-    push_kwargs = kwargs
-    push_kwargs["deduplicate"] = deduplicate
-    push_kwargs["deduplication_mode"] = deduplication_mode
-    push_kwargs["push_mode"] = push_mode
-    push_kwargs["write_through"] = write_through
-    push_kwargs["retries"] = _coerce_retries(retries) if native_writer else retries
-    if truncate_range or (not native_writer and truncate_range is not None):
-        push_kwargs["range"] = truncate_range
-
+    options["write_through"] = write_through
+    options["retries"] = _coerce_retries(retries) if native_writer else retries
     logger.debug("pushing %d rows", n_rows)
     start = time.time()
-
-    writer.push(push_data, **push_kwargs)
-
+    writer.push(push_data, **options)
     logger.debug("pushed %d rows in %s seconds", n_rows, (time.time() - start))
-
     return ret
 
 
