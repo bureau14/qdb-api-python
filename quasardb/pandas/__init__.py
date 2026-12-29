@@ -523,26 +523,35 @@ def write_dataframes(
     Parameters:
     -----------
 
-    dfs: dict[str | quasardb.Table | RestTable, pd.DataFrame] | list[tuple[str | quasardb.Table | RestTable, pd.DataFrame]]
+    dfs: dict[str | quasardb.Table | RestTable | AsyncRestTable, pd.DataFrame] | list[tuple[str | quasardb.Table | RestTable | AsyncRestTable, pd.DataFrame]]
       This can be either a dict that maps table (either objects or names) to a dataframe, or a list
-      of table<>dataframe tuples.
+      of (table, dataframe) pairs.
+      An empty collection raises InvalidArgumentError.
 
     cluster: quasardb.Cluster or quasardb.RestCluster
-      Active connection to the QuasarDB cluster
+      Active connection to the QuasarDB cluster, including pooled sessions.
 
     create: optional bool
       Whether to create the table. Defaults to False.
 
     shard_size: optional datetime.timedelta
       The shard size of the timeseries you wish to create when `create` is True.
+
+    writer: optional quasardb.Writer or RestWriter
+      Use a native writer or the writing REST connection's own writer.
+
+    Adapter validation failures leave created tables in place without submitting
+    rows. Earlier REST requests can commit before a later request fails.
     """
 
     # Prepare each frame against the destination schema and let NumPy submit it.
     #
-    # 1. Resolve table names, create any requested tables, and prepare each frame
-    #    against the schema that actually exists.
+    # 1. Check the writer before creating tables, then prepare each frame
+    #    against the stored schema, which may differ from the inferred one.
     # 2. Pass the prepared frames to NumPy for transport-specific submission.
 
+    # 1. Validate the destination and prepare the frames.
+    qdbnp._validate_write_connection(cluster, writer, asynchronous=False)
     # If dfs is a dict, we convert it to a list of tuples.
     if isinstance(dfs, dict):
         dfs = list(dfs.items())
@@ -550,7 +559,6 @@ def write_dataframes(
     if shard_size is not None and create == False:
         raise ValueError("Invalid argument: shard size provided while create is False")
 
-    # 1. Prepare columns against the destination schema.
     # If the tables are provided as strings, we look them up.
     dfs_ = []
     for table, df in dfs:

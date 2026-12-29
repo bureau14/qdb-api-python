@@ -59,14 +59,14 @@ from quasardb.typing import (
 )
 
 if TYPE_CHECKING:
-    from quasardb.rest import RestTable, RestWriter
+    from quasardb.rest import AsyncRestTable, AsyncRestWriter, RestTable, RestWriter
 
 logger = logging.getLogger("quasardb.numpy")
 
 
 TableLike = Union[str, Table]
 WriteTable = Union[Table, "RestTable"]
-WriteTableLike = Union[TableLike, "RestTable"]
+WriteTableLike = Union[TableLike, "RestTable", "AsyncRestTable"]
 WriteWriter = Union[Writer, "RestWriter"]
 IndexedMaskedArrays = Tuple[NDArrayTime, Dict[str, MaskedArrayAny]]
 
@@ -808,6 +808,34 @@ def stream_arrays(
             yield _reader_batch_to_arrays(batch)
 
 
+def _validate_write_connection(
+    cluster, writer, *, asynchronous: bool
+) -> Union[ClusterConnection, quasardb.AsyncRestCluster]:
+    """Check the writer type and REST connection ownership before table creation."""
+    conn = quasardb.pool.unwrap(cluster)
+    if isinstance(conn, Cluster):
+        if asynchronous:
+            raise quasardb.InvalidArgumentError("Async writes require AsyncRestCluster")
+        _type_check(writer, "writer", Writer)
+        return conn
+
+    from quasardb.rest import AsyncRestCluster, AsyncRestWriter, RestCluster, RestWriter
+
+    if asynchronous:
+        connection_type, writer_type = AsyncRestCluster, AsyncRestWriter
+    else:
+        connection_type, writer_type = RestCluster, RestWriter
+    _type_check(conn, "cluster", connection_type, allow_none=False)
+    _type_check(writer, "writer", writer_type)
+    # A writer from another REST connection would submit rows there even
+    # though pandas creates tables on the supplied connection.
+    if writer is not None and writer._cluster is not conn:
+        raise quasardb.InvalidArgumentError(
+            f"Expected {writer_type.__name__} from the writing connection"
+        )
+    return conn
+
+
 def write_arrays(
     data: Any,
     cluster: ClusterConnection,
@@ -858,11 +886,10 @@ def write_arrays(
     cluster: quasardb.Cluster or quasardb.RestCluster
       Active connection to the QuasarDB cluster
 
-    table: quasardb.Table, RestTable or str
+    table: quasardb.Table, RestTable, AsyncRestTable or str
       Either a string or a reference to a QuasarDB Timeseries table object.
       For example, 'my_table' or cluster.table('my_table') are both valid values.
 
-      Defaults to False.
 
     index: optional np.array with dtype datetime64[ns]
       Optionally explicitly provide an array as the $timestamp index. If not provided,
@@ -961,14 +988,16 @@ def write_arrays(
       REST accepts only the default.
     """
 
-    # Both transports share one preparation and submission flow.
+    # Stage all tables before submitting rows to the native or REST writer.
     #
-    # 1. Normalize the public options, including the legacy push mode flags.
+    # 1. Check the writer and normalize options, including legacy push mode flags.
     # 2. Choose a batch container that accepts the normalized arrays.
     # 3. Resolve each table before preparing its columns in schema order.
     # 4. Submit the prepared batch through the writer for this connection.
 
-    # 1. Normalize public options.
+    # 1. Validate the connection and options.
+    connection = _validate_write_connection(cluster, writer, asynchronous=False)
+    native_writer = isinstance(connection, Cluster)
     if table:
         logger.debug("table explicitly provided, assuming single-table write")
         data = [(table, data)]
@@ -1020,7 +1049,6 @@ def write_arrays(
     if writer is None:
         writer = cluster.writer()
 
-    native_writer = isinstance(writer, Writer)
     write_dtypes = _ctype_to_dtype if native_writer else _rest_dtypes
     if native_writer:
         push_data = quasardb.WriterData()

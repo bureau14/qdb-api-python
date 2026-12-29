@@ -8,7 +8,7 @@ from quasardb.quasardb import Cluster, Table
 from quasardb.typing import ClusterConnection
 
 if TYPE_CHECKING:
-    from quasardb.rest import RestTable
+    from quasardb.rest import AsyncRestCluster, AsyncRestTable, RestTable
 
 logger = logging.getLogger("quasardb.table_cache")
 
@@ -50,15 +50,18 @@ def store(table: Table, table_name: Optional[str] = None) -> Table:
     return table
 
 
-def lookup(table_name: str, conn: ClusterConnection) -> Union[Table, RestTable]:
-    """
-    Retrieves a native table from _cache if it already exists. If it does not
-    exist, looks up the table from `conn` and puts it in the cache.
+def lookup(
+    table_name: str, conn: Union[ClusterConnection, AsyncRestCluster]
+) -> Union[Table, RestTable, AsyncRestTable]:
+    """Look up a table by name.
+
+    Native connections share a cache keyed only by table name. Clear it before
+    switching clusters with overlapping table names. REST connections bypass
+    this cache and return a fresh handle that loads its own schema on demand.
     """
     conn = unwrap(conn)
     if not isinstance(conn, Cluster):
-        # Native store() eagerly retrieves metadata. REST handles load their schema
-        # on first use and belong to the connection that fetches it.
+        # store() calls retrieve_metadata(), which only native tables provide.
         return conn.table(table_name)
     if exists(table_name):
         return _cache[table_name]
@@ -70,9 +73,15 @@ def lookup(table_name: str, conn: ClusterConnection) -> Union[Table, RestTable]:
 
 
 def resolve(
-    table: Union[str, Table, RestTable], conn: ClusterConnection
-) -> Union[Table, RestTable]:
-    """Resolve a table on the connection that will write it."""
+    table: Union[str, Table, RestTable, AsyncRestTable],
+    conn: Union[ClusterConnection, AsyncRestCluster],
+) -> Union[Table, RestTable, AsyncRestTable]:
+    """Accept a table name or handle for a write.
+
+    Names go through lookup(). REST writes reuse only handles owned by the
+    writing connection. Native writes reuse any native handle, so callers
+    must supply one from the destination cluster.
+    """
     if isinstance(table, str):
         return lookup(table, conn)
 

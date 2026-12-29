@@ -223,6 +223,8 @@ def test_native_import_without_rest_dependencies():
 import sys
 sys.modules["httpx"] = sys.modules["pyarrow"] = None
 import quasardb
+import quasardb.numpy
+import quasardb.pandas
 assert quasardb.Cluster
 assert "quasardb.rest" not in sys.modules
 """,
