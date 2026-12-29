@@ -141,7 +141,7 @@ def test_dataframe_can_read_ranges(
     assert df5.shape[0] == (row_count / 4) * 3
 
 
-@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
 def test_write_dataframe(
     adapter_write, df_with_table, qdbd_connection, native_connection
 ):

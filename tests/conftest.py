@@ -53,7 +53,7 @@ def _qdbd_settings():
 def override_cluster_endpoints(
     transports=("native", "rest-http", "rest-https"),
     security=("insecure", "secure"),
-    query_modes=None,
+    client_modes=None,
 ):
     """Run an opted-in test on the selected transports and backends."""
     endpoints = []
@@ -61,27 +61,27 @@ def override_cluster_endpoints(
         for backend in security:
             endpoint = (transport, backend)
             name = "-".join(endpoint)
-            if query_modes is None:
+            if client_modes is None:
                 endpoints.append(pytest.param(endpoint, id=name))
                 continue
-            for mode in query_modes:
+            for mode in client_modes:
                 if mode == "async" and transport == "native":
                     continue
                 endpoints.append(pytest.param(endpoint, mode, id=f"{name}-{mode}"))
 
-    if query_modes is None:
+    if client_modes is None:
         return pytest.mark.parametrize("endpoint", endpoints, indirect=True)
     return pytest.mark.parametrize(
-        ("endpoint", "query_mode"), endpoints, indirect=["endpoint"], scope="module"
+        ("endpoint", "client_mode"), endpoints, indirect=["endpoint"], scope="module"
     )
 
 
 @pytest.fixture
-def rest_query(query_mode, cluster_settings):
+def rest_query(client_mode, cluster_settings):
     """Open a REST query and optionally collect its batches before closing."""
 
     def execute(query, *, collect=True, **kwargs):
-        if query_mode == "sync":
+        if client_mode == "sync":
             with quasardb.Cluster(**cluster_settings) as conn:
                 with conn.stream_query(query, **kwargs) as stream:
                     return list(stream) if collect else None
@@ -97,9 +97,9 @@ def rest_query(query_mode, cluster_settings):
 
 
 @pytest.fixture
-def adapter_query(query_mode, cluster_settings, qdbd_connection):
+def adapter_query(client_mode, cluster_settings, qdbd_connection):
     def execute(adapter, query, *, stream=False, **kwargs):
-        if query_mode == "sync":
+        if client_mode == "sync":
             if stream:
                 return list(adapter.stream_query(qdbd_connection, query, **kwargs))
             return adapter.query(qdbd_connection, query, **kwargs)
@@ -117,9 +117,9 @@ def adapter_query(query_mode, cluster_settings, qdbd_connection):
 
 
 @pytest.fixture
-def adapter_write(query_mode, cluster_settings, qdbd_connection):
+def adapter_write(client_mode, cluster_settings, qdbd_connection):
     def execute(adapter, data, table, **kwargs):
-        if query_mode == "sync":
+        if client_mode == "sync":
             if adapter is qdbnp:
                 return adapter.write_arrays(data, qdbd_connection, table, **kwargs)
             return adapter.write_dataframe(data, qdbd_connection, table, **kwargs)

@@ -47,7 +47,7 @@ def _read_single_column(conn, table, column, *, ranges=None):
 
 
 @conftest.override_cdtypes("native")
-@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
 def test_array_read_write_native_dtypes(
     array_with_index_and_table, adapter_write, qdbd_connection, native_connection
 ):
@@ -73,7 +73,7 @@ def test_array_read_write_native_dtypes(
 
 
 @conftest.override_cdtypes("inferrable")
-@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
 def test_array_read_write_inferrable_dtypes(
     array_with_index_and_table, adapter_write, native_connection
 ):
@@ -188,7 +188,7 @@ def test_provide_index_as_dict(array_with_index_and_table, qdbd_connection):
 @conftest.override_cluster_endpoints(
     transports=("native", "rest-http"),
     security=("insecure",),
-    query_modes=("sync", "async"),
+    client_modes=("sync", "async"),
 )
 def test_provide_index_as_dict_has_no_side_effects_sc16279(
     array_with_index_and_table, adapter_write, native_connection
@@ -236,13 +236,13 @@ def test_provide_index_as_dict_has_no_side_effects_sc16279(
 ######
 
 
-@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
 def test_write_requires_index(adapter_write, table):
     with pytest.raises(RuntimeError, match="Invalid index: no index provided."):
         adapter_write(qdbnp, {"the_int64": np.array([42])}, table)
 
 
-@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
 @pytest.mark.parametrize(
     "options,error",
     [
@@ -651,7 +651,7 @@ def test_query_valid_results(array_with_index_and_table, qdbd_connection):
 
 
 @conftest.override_cluster_endpoints(
-    transports=("rest-http",), security=("insecure",), query_modes=("async",)
+    transports=("rest-http",), security=("insecure",), client_modes=("async",)
 )
 @conftest.override_cdtypes(np.dtype("float64"))
 @conftest.override_sparsify("partial")

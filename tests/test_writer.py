@@ -380,7 +380,7 @@ async def _push_duplicate_async(cluster_settings, table_name, index, columns, op
         await conn.writer().push_async(data, **options)
 
 
-@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
 @pytest.mark.parametrize(
     "options, expected_rows",
     [
@@ -392,7 +392,7 @@ async def _push_duplicate_async(cluster_settings, table_name, index, columns, op
 )
 def test_direct_writer_deduplication(
     qdbd_connection,
-    query_mode,
+    client_mode,
     cluster_settings,
     native_connection,
     int64_table,
@@ -411,7 +411,7 @@ def test_direct_writer_deduplication(
     writer.push(data, **options)
 
     name = int64_table.get_name()
-    if query_mode == "async":
+    if client_mode == "async":
         asyncio.run(
             _push_duplicate_async(cluster_settings, name, index, columns, options)
         )
