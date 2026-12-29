@@ -753,13 +753,16 @@ class RestTable(_RestTable):
         columns: Sequence[ColumnInfo],
         shard_size: datetime.timedelta = datetime.timedelta(days=1),
     ) -> None:
-        """Create the table, raising AliasAlreadyExistsError on a conflict."""
+        """Create the table, raising AliasAlreadyExistsError on a conflict.
+
+        The next list_columns() fetches the schema even after a conflict.
+        """
         self._cluster._require_open()
         with self._schema_lock:
-            self._cluster._send_request(self._create_request(columns, shard_size))
-            # Another client may have dropped the table since our last lookup.
-            # After a successful create, reload the new schema on first use.
+            # Another client may have dropped or extended the table. Invalidate
+            # before sending so a conflict also forces a fresh schema lookup.
             self._columns = None
+            self._cluster._send_request(self._create_request(columns, shard_size))
 
 
 class AsyncRestTable(_RestTable):
@@ -784,13 +787,16 @@ class AsyncRestTable(_RestTable):
         columns: Sequence[ColumnInfo],
         shard_size: datetime.timedelta = datetime.timedelta(days=1),
     ) -> None:
-        """Create the table, raising AliasAlreadyExistsError on a conflict."""
+        """Create the table, raising AliasAlreadyExistsError on a conflict.
+
+        The next list_columns_async() fetches the schema even after a conflict.
+        """
         self._cluster._require_open()
         async with self._schema_lock:
-            await self._cluster._send_request(self._create_request(columns, shard_size))
-            # Another client may have dropped the table since our last lookup.
-            # After a successful create, reload the new schema on first use.
+            # Another client may have dropped or extended the table. Invalidate
+            # before sending so a conflict also forces a fresh schema lookup.
             self._columns = None
+            await self._cluster._send_request(self._create_request(columns, shard_size))
 
 
 class RestWriterData:
