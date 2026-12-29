@@ -245,6 +245,30 @@ def test_cannot_double_create(endpoint_table, entry_name):
         )
 
 
+@conftest.override_cluster_endpoints()
+def test_retrieve_metadata_after_recreation(
+    qdbd_connection, native_connection, table_name
+):
+    table = qdbd_connection.table(table_name)
+    table.retrieve_metadata()
+    table.create([])
+    assert table.list_columns() == []
+
+    # A different handle can replace the whole table under the same name.
+    native = native_connection.table(table_name)
+    native.remove()
+    shard_size = datetime.timedelta(hours=1)
+    ttl = datetime.timedelta(days=7)
+    native.create(
+        [quasardb.ColumnInfo(quasardb.ColumnType.Int64, "n")], shard_size, ttl
+    )
+    assert table.list_columns() == []
+    table.retrieve_metadata()
+    assert table.column_id_by_index(0) == "n"
+    assert table.get_shard_size() == shard_size
+    assert table.get_ttl() == ttl
+
+
 def _double_col_name(table):
     return table.list_columns()[0].name
 

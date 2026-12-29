@@ -61,7 +61,7 @@ def lookup(
     """
     conn = unwrap(conn)
     if not isinstance(conn, Cluster):
-        # store() calls retrieve_metadata(), which only native tables provide.
+        # A name alone cannot identify the connection that owns a REST handle.
         return conn.table(table_name)
     if exists(table_name):
         return _cache[table_name]

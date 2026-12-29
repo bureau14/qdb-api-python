@@ -774,7 +774,10 @@ class _RestTable:
 
 
 class RestTable(_RestTable):
-    """Cache columns, shard size and TTL together on first access."""
+    """Cache columns, shard size and TTL together on first access.
+
+    Call retrieve_metadata() after another handle changes the table.
+    """
 
     def __init__(self, cluster: RestCluster, name: str) -> None:
         super().__init__(name)
@@ -782,13 +785,23 @@ class RestTable(_RestTable):
         # A concurrent lookup must finish before creation invalidates the schema.
         self._schema_lock = threading.Lock()
 
-    def _get_metadata(self) -> _TableMetadata:
+    def _get_metadata(self, *, refresh: bool = False) -> _TableMetadata:
         self._cluster._require_open()
         with self._schema_lock:
+            if refresh:
+                self._metadata = None
             if self._metadata is None:
                 body = self._cluster._send_request(self._schema_request())
                 self._metadata = _TableMetadata(body)
             return self._metadata
+
+    def retrieve_metadata(self) -> None:
+        """Refresh cached metadata, leaving the cache empty for a missing table."""
+        try:
+            self._get_metadata(refresh=True)
+        except AliasNotFoundError:
+            # Native retrieve_metadata() also permits lookup before creation.
+            return
 
     def list_columns(self) -> List[ColumnInfo]:
         """Return independent copies of the data columns in positional write order."""
@@ -852,7 +865,10 @@ class RestTable(_RestTable):
 
 
 class AsyncRestTable(_RestTable):
-    """Cache columns, shard size and TTL together on first access."""
+    """Cache columns, shard size and TTL together on first access.
+
+    Await retrieve_metadata_async() after another handle changes the table.
+    """
 
     def __init__(self, cluster: AsyncRestCluster, name: str) -> None:
         super().__init__(name)
@@ -860,13 +876,23 @@ class AsyncRestTable(_RestTable):
         # A concurrent lookup must finish before creation invalidates the schema.
         self._schema_lock = asyncio.Lock()
 
-    async def _get_metadata(self) -> _TableMetadata:
+    async def _get_metadata(self, *, refresh: bool = False) -> _TableMetadata:
         self._cluster._require_open()
         async with self._schema_lock:
+            if refresh:
+                self._metadata = None
             if self._metadata is None:
                 body = await self._cluster._send_request(self._schema_request())
                 self._metadata = _TableMetadata(body)
             return self._metadata
+
+    async def retrieve_metadata_async(self) -> None:
+        """Refresh cached metadata, leaving the cache empty for a missing table."""
+        try:
+            await self._get_metadata(refresh=True)
+        except AliasNotFoundError:
+            # Native retrieve_metadata() also permits lookup before creation.
+            return
 
     async def list_columns_async(self) -> List[ColumnInfo]:
         """Return independent copies of the data columns in positional write order."""
