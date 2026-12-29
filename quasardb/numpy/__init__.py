@@ -502,27 +502,11 @@ def _coerce_data(
     return data
 
 
-def _probe_length(
-    xs: Union[Dict[Any, NDArrayAny], Iterable[NDArrayAny]],
-) -> Optional[int]:
-    """
-    Returns the length of the first non-null array in `xs`, or None if all arrays
-    are null.
-    """
-    if isinstance(xs, dict):
-        return _probe_length(xs.values())
-
-    for x in xs:
-        if x is not None:
-            return x.size
-
-    return None
-
-
 def _ensure_list(
     xs: Union[List[Any], Dict[Any, Any], NDArrayAny],
     cinfos: List[Tuple[str, quasardb.ColumnType]],
     write_dtypes: Dict[quasardb.ColumnType, List[DType]],
+    row_count: int,
 ) -> List[Any]:
     """
     If input data is a dict, ensures it's converted to a list with the correct
@@ -541,32 +525,16 @@ def _ensure_list(
     # As we only accept list-likes or dicts as input data, it *must* be a dict at this
     # point
     assert isinstance(xs, dict)
+    # A frame with no matching columns must not silently insert all-null rows.
+    if not xs or all(value is None for value in xs.values()):
+        raise ValueError("No data arrays provided")
 
-    logger.debug("data was provided as dict, coercing to list")
-
-    # As we may have non-existing keys, we would like to initialize those as a masked
-    # array with all elements masked. In those cases, though, we need to know the size
-    # of the array.
-    n = _probe_length(xs)
-
-    if n is None:
-        logger.error("Unable to probe length: provided arrays: %s", xs)
-        raise ValueError("Unable to probe array length: all provided arrays None?")
-
-    ret = list()
-
-    for i in range(len(cinfos)):
-        (cname, ctype) = cinfos[i]
-
-        xs_ = None
-        if cname in xs:
-            xs_ = xs[cname]
+    ret = []
+    for name, ctype in cinfos:
+        if name in xs:
+            ret.append(xs[name])
         else:
-            dtype = _best_dtype_for_ctype(ctype, None, write_dtypes)
-            xs_ = ma.masked_all(n, dtype=dtype)
-
-        ret.append(xs_)
-
+            ret.append(ma.masked_all(row_count, dtype=write_dtypes[ctype][0]))
     return ret
 
 
@@ -909,6 +877,37 @@ def _write_options(
     return data, kwargs
 
 
+def _stage_arrays(
+    batch, table, columns, data, *, index, dtype, infer_types, write_dtypes, options
+):
+    """Validate one table against its destination schema and stage its aligned arrays."""
+    cinfos = [(column.name, column.type) for column in columns]
+    dtype = _coerce_dtype(dtype, cinfos)
+    if index is None and isinstance(data, dict) and "$timestamp" in data:
+        # Keep the caller's dictionary reusable. With an explicit index,
+        # $timestamp is ignored like any other non-data column.
+        data = data.copy()
+        index = data.pop("$timestamp")
+        if ma.isMA(index):
+            index = index.data
+    if index is None:
+        raise RuntimeError("Invalid index: no index provided.")
+
+    arrays = _ensure_list(data, cinfos, write_dtypes, len(index))
+    if len(arrays) != len(cinfos):
+        raise InvalidDataCardinalityError(arrays, cinfos)
+    if infer_types is True:
+        dtype = _add_desired_dtypes(dtype, cinfos, arrays, write_dtypes)
+    arrays = _coerce_data(ensure_ma(arrays, dtype=dtype), dtype)
+    # Validate in Python while we still have the column names for dtype errors.
+    _validate_dtypes(arrays, cinfos, write_dtypes)
+    options["deduplicate"] = _coerce_deduplicate(
+        options["deduplicate"], options["deduplication_mode"], cinfos
+    )
+    batch.append(table, index, arrays)
+    return len(index)
+
+
 def write_arrays(
     data: Any,
     cluster: ClusterConnection,
@@ -936,7 +935,6 @@ def write_arrays(
     """
     Write multiple aligned numpy arrays to a table.
 
-    Each REST row must fit in a 64 MiB request including Arrow IPC framing.
     A REST write can span multiple requests. If a later request fails, earlier
     rows may already be stored.
 
@@ -946,12 +944,11 @@ def write_arrays(
     data: Iterable of np.array, or dict-like of str:np.array
       Numpy arrays to write into the database. Can either be a list of numpy arrays,
       in which case they are expected to be in the same order as table.list_columns(),
-      and an array is provided for each of the columns. If `index` is None, the first
-      array will be assumed to be an index with dtype `datetime64[ns]`.
+      and an array is provided for each of the columns. Pass an explicit index for this form.
 
       Alternatively, a dict of key/values may be provided, where the key is expected
-      to be a table column label, and the value is expected to be a np.array. If present,
-      a column with label '$timestamp' will be used as the index.
+      to be a table column label, and the value is expected to be a np.array. Without an explicit
+      index, include '$timestamp' in the dictionary.
 
       In all cases, all numpy arrays are expected to be of exactly the same length as the
       index.
@@ -965,8 +962,8 @@ def write_arrays(
 
 
     index: optional np.array with dtype datetime64[ns]
-      Optionally explicitly provide an array as the $timestamp index. If not provided,
-      the first array provided to `data` will be used as the index.
+      An explicit index takes precedence over the dictionary's '$timestamp'.
+      Missing both raises RuntimeError.
 
     dtype: optional dtype, list of dtype, or dict of dtype
       Optional data type to force. If a single dtype, will force that dtype to all
@@ -1091,87 +1088,39 @@ def write_arrays(
 
     write_dtypes = _ctype_to_dtype if native_writer else _rest_dtypes
     if native_writer:
-        push_data = quasardb.WriterData()
+        batch = quasardb.WriterData()
     else:
         from quasardb.rest import RestWriterData
 
-        push_data = RestWriterData()
-
-    ret: List[WriteTable] = []
-    n_rows = 0
+        batch = RestWriterData()
 
     # 3. Prepare the columns in schema order.
-    for table_, data_ in pairs:
-        # Acquire reference to table_ if string is provided
-        table_ = table_cache.resolve(table_, cluster)
-
-        cinfos = [(x.name, x.type) for x in table_.list_columns()]
-        dtype_ = _coerce_dtype(dtype, cinfos)
-
-        assert type(dtype_) is list
-        assert len(dtype_) is len(cinfos)
-
-        if index is None and isinstance(data_, dict) and "$timestamp" in data_:
-            # Create shallow copy of `data_` so that we don't modify the reference, i.e.
-            # delete keys.
-            #
-            # This ensures that the user can call the same function multiple times without
-            # side-effects.
-            data_ = data_.copy()
-            index_ = data_.pop("$timestamp")
-
-            if ma.isMA(index_):
-                # Index might be a masked array
-                index_ = index_.data
-
-            assert "$timestamp" not in data_
-        elif index is not None:
-            index_ = index
-        else:
-            raise RuntimeError("Invalid index: no index provided.")
-
-        assert index_ is not None
-
-        data_ = _ensure_list(data_, cinfos, write_dtypes)
-
-        if len(data_) != len(cinfos):
-            raise InvalidDataCardinalityError(data_, cinfos)
-
-        if infer_types is True:
-            dtype_ = _add_desired_dtypes(dtype_, cinfos, data_, write_dtypes)
-
-        data_ = ensure_ma(data_, dtype=dtype_)
-        assert isinstance(data_, list)
-        data_ = _coerce_data(data_, dtype_)
-
-        # Just some additional friendly information about incorrect dtypes, we'd
-        # prefer to have this information thrown from Python instead of native
-        # code as it generally makes for somewhat better error context.
-        _validate_dtypes(data_, cinfos, write_dtypes)
-
-        options["deduplicate"] = _coerce_deduplicate(
-            options["deduplicate"], options["deduplication_mode"], cinfos
+    destinations = []
+    n_rows = 0
+    for target, values in pairs:
+        destination = table_cache.resolve(target, cluster)
+        columns = destination.list_columns()
+        n_rows += _stage_arrays(
+            batch,
+            destination,
+            columns,
+            values,
+            index=index,
+            dtype=dtype,
+            infer_types=infer_types,
+            write_dtypes=write_dtypes,
+            options=options,
         )
-
-        # Sanity check
-        assert len(data_) == len(cinfos)
-
-        for i in range(len(data_)):
-            assert len(data_[i]) == len(index_)
-
-        push_data.append(table_, index_, data_)
-
-        n_rows += len(index_)
-        ret.append(table_)
+        destinations.append(destination)
 
     # 4. Submit the prepared batch.
     options["write_through"] = write_through
     options["retries"] = _coerce_retries(retries) if native_writer else retries
     logger.debug("pushing %d rows", n_rows)
     start = time.time()
-    writer.push(push_data, **options)
+    writer.push(batch, **options)
     logger.debug("pushed %d rows in %s seconds", n_rows, (time.time() - start))
-    return ret
+    return destinations
 
 
 def _xform_query_results(
