@@ -701,9 +701,14 @@ class _RestTable:
         return self._name
 
     def _schema_request(self) -> Dict[str, Any]:
+        segment = quote(self._name, safe="")
+        # quote leaves dots unescaped. HTTPX removes a whole "." or ".."
+        # segment when it joins the table path to the base URL.
+        if segment in (".", ".."):
+            segment = segment.replace(".", "%2E")
         return {
             "method": "GET",
-            "url": "tables/" + quote(self._name, safe=""),
+            "url": "tables/" + segment,
             "headers": {},
         }
 
