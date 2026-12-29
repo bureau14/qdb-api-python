@@ -692,10 +692,29 @@ class AsyncRestCluster(_RestConnection):
                 await batches.aclose()
 
 
+class _TableMetadata:
+    """Keep the columns and durations from one table response together."""
+
+    def __init__(self, body: bytes) -> None:
+        schema = json.loads(body)
+        self.shard_size = datetime.timedelta(milliseconds=schema["shard_size"])
+        self.ttl = datetime.timedelta(milliseconds=schema["ttl"])
+        # The REST schema includes the implicit index. Native list_columns
+        # exposes only data columns, in their positional write order.
+        self._columns = [
+            (_column_types[col["type"]], col["name"], col.get("symtable", ""))
+            for col in schema["columns"]
+            if col["name"] != "$timestamp"
+        ]
+
+    def list_columns(self) -> List[ColumnInfo]:
+        return [ColumnInfo(*column) for column in self._columns]
+
+
 class _RestTable:
     def __init__(self, name: str) -> None:
         self._name = name
-        self._columns: Optional[List[Tuple[ColumnType, str, str]]] = None
+        self._metadata: Optional[_TableMetadata] = None
 
     def get_name(self) -> str:
         return self._name
@@ -711,15 +730,6 @@ class _RestTable:
             "url": "tables/" + segment,
             "headers": {},
         }
-
-    def _cache_schema(self, body: bytes) -> None:
-        # The REST schema includes the implicit index. Native list_columns
-        # exposes only data columns, in their positional write order.
-        self._columns = [
-            (_column_types[col["type"]], col["name"], col.get("symtable", ""))
-            for col in json.loads(body)["columns"]
-            if col["name"] != "$timestamp"
-        ]
 
     def _create_request(
         self, columns: Sequence[ColumnInfo], shard_size: datetime.timedelta
@@ -743,19 +753,40 @@ class _RestTable:
 
 
 class RestTable(_RestTable):
+    """Cache columns, shard size and TTL together on first access."""
+
     def __init__(self, cluster: RestCluster, name: str) -> None:
         super().__init__(name)
         self._cluster = cluster
         # A concurrent lookup must finish before creation invalidates the schema.
         self._schema_lock = threading.Lock()
 
-    def list_columns(self) -> List[ColumnInfo]:
-        """Return independent copies of the data columns in positional write order."""
+    def _get_metadata(self) -> _TableMetadata:
         self._cluster._require_open()
         with self._schema_lock:
-            if self._columns is None:
-                self._cache_schema(self._cluster._send_request(self._schema_request()))
-            return [ColumnInfo(*column) for column in self._columns]
+            if self._metadata is None:
+                body = self._cluster._send_request(self._schema_request())
+                self._metadata = _TableMetadata(body)
+            return self._metadata
+
+    def list_columns(self) -> List[ColumnInfo]:
+        """Return independent copies of the data columns in positional write order."""
+        metadata = self._get_metadata()
+        return metadata.list_columns()
+
+    def get_shard_size(self) -> datetime.timedelta:
+        """Return the duration of a shard."""
+        metadata = self._get_metadata()
+        return metadata.shard_size
+
+    def get_ttl(self) -> datetime.timedelta:
+        """Return the table TTL, or zero when expiration is disabled."""
+        metadata = self._get_metadata()
+        return metadata.ttl
+
+    def has_ttl(self) -> bool:
+        """Return whether the table has a nonzero TTL."""
+        return bool(self.get_ttl())
 
     def create(
         self,
@@ -770,26 +801,45 @@ class RestTable(_RestTable):
         with self._schema_lock:
             # Another client may have dropped or extended the table. Invalidate
             # before sending so a conflict also forces a fresh schema lookup.
-            self._columns = None
+            self._metadata = None
             self._cluster._send_request(self._create_request(columns, shard_size))
 
 
 class AsyncRestTable(_RestTable):
+    """Cache columns, shard size and TTL together on first access."""
+
     def __init__(self, cluster: AsyncRestCluster, name: str) -> None:
         super().__init__(name)
         self._cluster = cluster
         # A concurrent lookup must finish before creation invalidates the schema.
         self._schema_lock = asyncio.Lock()
 
-    async def list_columns_async(self) -> List[ColumnInfo]:
-        """Return independent copies of the data columns in positional write order."""
+    async def _get_metadata(self) -> _TableMetadata:
         self._cluster._require_open()
         async with self._schema_lock:
-            if self._columns is None:
-                self._cache_schema(
-                    await self._cluster._send_request(self._schema_request())
-                )
-            return [ColumnInfo(*column) for column in self._columns]
+            if self._metadata is None:
+                body = await self._cluster._send_request(self._schema_request())
+                self._metadata = _TableMetadata(body)
+            return self._metadata
+
+    async def list_columns_async(self) -> List[ColumnInfo]:
+        """Return independent copies of the data columns in positional write order."""
+        metadata = await self._get_metadata()
+        return metadata.list_columns()
+
+    async def get_shard_size_async(self) -> datetime.timedelta:
+        """Return the duration of a shard."""
+        metadata = await self._get_metadata()
+        return metadata.shard_size
+
+    async def get_ttl_async(self) -> datetime.timedelta:
+        """Return the table TTL, or zero when expiration is disabled."""
+        metadata = await self._get_metadata()
+        return metadata.ttl
+
+    async def has_ttl_async(self) -> bool:
+        """Return whether the table has a nonzero TTL."""
+        return bool(await self.get_ttl_async())
 
     async def create_async(
         self,
@@ -804,7 +854,7 @@ class AsyncRestTable(_RestTable):
         async with self._schema_lock:
             # Another client may have dropped or extended the table. Invalidate
             # before sending so a conflict also forces a fresh schema lookup.
-            self._columns = None
+            self._metadata = None
             await self._cluster._send_request(self._create_request(columns, shard_size))
 
 

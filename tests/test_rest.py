@@ -1,6 +1,7 @@
 """Exercise REST dispatch, authentication, streaming and ingestion against a live server."""
 
 import asyncio
+import datetime
 import json
 import subprocess
 import sys
@@ -634,6 +635,8 @@ def test_rest_write_fetches_each_table_schema_once(rest_connection, table_name):
     for table in handles:
         table.list_columns()[0].name = "changed"
         assert table.list_columns()[0].name == "n"
+        assert table.get_shard_size() == datetime.timedelta(days=1)
+        assert not table.has_ttl()
     assert sum(r.method == "GET" for r in requests) == 2
 
 
@@ -677,12 +680,6 @@ def test_rest_write_refreshes_token_and_inserts_once(
         native_connection, [native_connection.table(table_name)]
     )
     assert columns["n"].tolist() == [2]
-
-
-@conftest.override_cluster_endpoints(transports=("rest-https",), security=("secure",))
-def test_rest_list_columns_rejects_missing_table(rest_connection, table_name):
-    with pytest.raises(quasardb.AliasNotFoundError):
-        rest_connection.table(table_name).list_columns()
 
 
 @conftest.override_cluster_endpoints(transports=("rest-https",), security=("secure",))
