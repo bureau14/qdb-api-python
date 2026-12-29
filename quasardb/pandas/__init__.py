@@ -489,6 +489,38 @@ def _extract_columns(
     return ret
 
 
+def _normalize_frames(dfs, create: bool, shard_size: Optional[timedelta]):
+    """Normalize frame pairs and reject shard sizes that cannot take effect."""
+    if isinstance(dfs, dict):
+        dfs = list(dfs.items())
+
+    if shard_size is not None and not create:
+        raise ValueError("Invalid argument: shard size provided while create is False")
+    return dfs
+
+
+def _prepare_frame(
+    df: pd.DataFrame, columns: List[quasardb.ColumnInfo]
+) -> Dict[str, MaskedArrayAny]:
+    """Sort rows and extract arrays in the destination's column order."""
+    if not df.index.is_monotonic_increasing:
+        logger.warning(
+            "dataframe index is unsorted, resorting dataframe based on index"
+        )
+        df = df.sort_index().reindex()
+
+    # Pandas can promote sparse integers to floats. Extract masked arrays so
+    # NumPy can convert each column using the stored schema and its null mask.
+    cinfos = [(x.name, x.type) for x in columns]
+    data = _extract_columns(df, cinfos)
+    # Keep the index in the same masked-array format as the data columns.
+    data["$timestamp"] = ma.masked_array(
+        df.index.to_numpy(copy=False, dtype="datetime64[ns]")
+    )
+
+    return data
+
+
 def write_dataframes(
     dfs: Union[
         Dict[qdbnp.WriteTableLike, pd.DataFrame],
@@ -552,14 +584,8 @@ def write_dataframes(
 
     # 1. Validate the destination and prepare the frames.
     qdbnp._validate_write_connection(cluster, writer, asynchronous=False)
-    # If dfs is a dict, we convert it to a list of tuples.
-    if isinstance(dfs, dict):
-        dfs = list(dfs.items())
+    dfs = _normalize_frames(dfs, create, shard_size)
 
-    if shard_size is not None and create == False:
-        raise ValueError("Invalid argument: shard size provided while create is False")
-
-    # If the tables are provided as strings, we look them up.
     dfs_ = []
     for table, df in dfs:
         table = table_cache.resolve(table, cluster)
@@ -571,29 +597,10 @@ def write_dataframes(
         logger.debug("quasardb.pandas.write_dataframe, create = %s", create)
         assert isinstance(df, pd.DataFrame)
 
-        # Create table if requested
         if create:
             _create_table_from_df(df, table, shard_size)
 
-        cinfos = [(x.name, x.type) for x in table.list_columns()]
-
-        if not df.index.is_monotonic_increasing:
-            logger.warning(
-                "dataframe index is unsorted, resorting dataframe based on index"
-            )
-            df = df.sort_index().reindex()
-
-        # We pass everything else to our qdbnp.write_arrays function, as generally speaking
-        # it is (much) more sensible to deal with numpy arrays than Pandas dataframes:
-        # pandas has the bad habit of wanting to cast data to different types if your data
-        # is sparse, most notably forcing sparse integer arrays to floating points.
-
-        data = _extract_columns(df, cinfos)
-        data["$timestamp"] = ma.masked_array(
-            df.index.to_numpy(copy=False, dtype="datetime64[ns]")
-        )  # We cast to masked_array to enforce typing compliance
-
-        data_by_table.append((table, data))
+        data_by_table.append((table, _prepare_frame(df, table.list_columns())))
 
     # 2. Submit the prepared frames.
     kwargs["deprecation_stacklevel"] = kwargs.get("deprecation_stacklevel", 1) + 1
@@ -722,9 +729,8 @@ def write_pinned_dataframe(
     )
 
 
-def _create_table_from_df(
-    df: pd.DataFrame, table: qdbnp.WriteTable, shard_size: Optional[timedelta] = None
-) -> qdbnp.WriteTable:
+def _infer_columns(df: pd.DataFrame) -> List[quasardb.ColumnInfo]:
+    """Infer column definitions for table creation from the frame's values and dtypes."""
     cols = list()
 
     dtypes = _get_inferred_dtypes(df)
@@ -740,6 +746,14 @@ def _create_table_from_df(
             ct,
         )
         cols.append(quasardb.ColumnInfo(ct, c))
+
+    return cols
+
+
+def _create_table_from_df(
+    df: pd.DataFrame, table: qdbnp.WriteTable, shard_size: Optional[timedelta] = None
+) -> qdbnp.WriteTable:
+    cols = _infer_columns(df)
 
     try:
         if not shard_size:
