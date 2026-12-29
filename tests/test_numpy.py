@@ -635,11 +635,9 @@ def _prepare_query_test(array_with_index_and_table, qdbd_connection):
 
 
 @conftest.override_cluster_endpoints()
-def test_query_valid_results(
-    array_with_index_and_table, qdbd_connection, native_connection
-):
+def test_query_valid_results(array_with_index_and_table, qdbd_connection):
     (data, index, col, q) = _prepare_query_test(
-        array_with_index_and_table, native_connection
+        array_with_index_and_table, qdbd_connection
     )
 
     (idx, res) = qdbnp.query(qdbd_connection, q, index="$timestamp")
@@ -653,11 +651,11 @@ def test_query_valid_results(
 @conftest.override_sparsify("partial")
 @conftest.override_row_count(65_537)
 def test_async_rest_adapters_preserve_index_and_nulls_across_batches(
-    array_with_index_and_table, native_connection, adapter_query
+    array_with_index_and_table, qdbd_connection, adapter_query
 ):
     """The extra row forces query_async to concatenate two or more batches."""
     data, timestamps, column, query = _prepare_query_test(
-        array_with_index_and_table, native_connection
+        array_with_index_and_table, qdbd_connection
     )
     rows = np.arange(len(data))
     index, columns = adapter_query(qdbnp, query, dict=True)
@@ -672,11 +670,9 @@ def test_async_rest_adapters_preserve_index_and_nulls_across_batches(
 
 
 @conftest.override_cluster_endpoints()
-def test_query_unknown_index(
-    array_with_index_and_table, qdbd_connection, native_connection
-):
+def test_query_unknown_index(array_with_index_and_table, qdbd_connection):
     (data, index, col, q) = _prepare_query_test(
-        array_with_index_and_table, native_connection
+        array_with_index_and_table, qdbd_connection
     )
 
     with pytest.raises(KeyError):
@@ -684,11 +680,9 @@ def test_query_unknown_index(
 
 
 @conftest.override_cluster_endpoints()
-def test_query_iota_index(
-    array_with_index_and_table, qdbd_connection, native_connection
-):
+def test_query_iota_index(array_with_index_and_table, qdbd_connection):
     (data, index, col, q) = _prepare_query_test(
-        array_with_index_and_table, native_connection
+        array_with_index_and_table, qdbd_connection
     )
 
     # Simple test which just ensures when no explicit index is provided,
@@ -702,11 +696,9 @@ def test_query_iota_index(
 
 @conftest.override_cluster_endpoints()
 @conftest.override_sparsify("partial")
-def test_query_masked_index(
-    array_with_index_and_table, qdbd_connection, native_connection
-):
+def test_query_masked_index(array_with_index_and_table, qdbd_connection):
     (data, index, col, q) = _prepare_query_test(
-        array_with_index_and_table, native_connection
+        array_with_index_and_table, qdbd_connection
     )
 
     with pytest.raises(ValueError):
@@ -744,10 +736,8 @@ def test_query_insert(array_with_index_and_table, qdbd_connection):
 
 
 @conftest.override_cluster_endpoints()
-def test_regression_sc10919_sc10933(
-    qdbd_connection, native_connection, table_name, start_date, row_count
-):
-    t = native_connection.table(table_name)
+def test_regression_sc10919_sc10933(qdbd_connection, table_name, start_date, row_count):
+    t = qdbd_connection.table(table_name)
 
     # Specific regresion test used in Python user guide / API documentation
     cols = [
@@ -771,7 +761,7 @@ def test_regression_sc10919_sc10933(
         "volume": np.random.randint(10000, 20000, row_count),
     }
 
-    qdbnp.write_arrays(data, native_connection, t, index=idx, infer_types=False)
+    qdbnp.write_arrays(data, qdbd_connection, t, index=idx, infer_types=False)
 
     # Retrieve just a single column, so that we know for sure we didn't
     # accidentally insert all null values.
