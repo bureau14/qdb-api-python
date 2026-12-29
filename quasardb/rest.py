@@ -1034,7 +1034,9 @@ def _iter_arrow_requests(
     # Arrow copies each string or blob, even when rows share one object.
     # Split large payloads before allocating those buffers. For a single row,
     # only the encoded size can tell us whether it fits.
-    if len(index) == 1 or _estimated_payload_fits(columns):
+    if len(columns) != len(schema) - 2:
+        raise InvalidArgumentError("Column count does not match the REST table schema")
+    if _estimated_payload_fits(name, len(index), columns, schema):
         body = _encode_arrow_batch(name, index, columns, schema)
         if body is not None:
             yield body
@@ -1049,31 +1051,59 @@ def _iter_arrow_requests(
         )
 
 
-def _estimated_payload_fits(columns: List[MaskedArrayAny]) -> bool:
-    """Estimate variable-length payload bytes before Arrow conversion."""
-    remaining = _max_rows_body_bytes
-    for column in columns:
-        if column.dtype.kind in "SU":
-            # NumPy reserves four bytes per Unicode code point, enough for UTF-8.
-            remaining -= column.nbytes
-            if remaining < 0:
-                return False
-        elif column.dtype.kind == "O":
-            # nbytes counts only pointers. At 4,096 rows, compressed() copies
-            # at most 32 KiB of pointers per block on 64-bit hosts. Larger
-            # blocks gave little speedup in Arrow encoding benchmarks and can
-            # copy more pointers than needed before the scan hits the byte limit.
-            block_size = 4096
-            for start in range(0, len(column), block_size):
-                for value in column[start : start + block_size].compressed():
-                    if isinstance(value, (bytes, bytearray)):
-                        remaining -= len(value)
-                    elif isinstance(value, str):
-                        remaining -= 4 * len(value)
-                    elif isinstance(value, memoryview):
-                        remaining -= value.nbytes
-                    if remaining < 0:
-                        return False
+def _estimate_variable_bytes(column: MaskedArrayAny, budget: int) -> int:
+    """Estimate text or blob bytes, stopping once the column exceeds the budget."""
+    if column.dtype.kind in "SU":
+        # NumPy reserves four bytes per Unicode code point, enough for UTF-8.
+        return column.nbytes
+    if column.dtype.kind != "O":
+        return 0
+
+    # Object array nbytes counts only pointers. At 4,096 rows, compressed()
+    # copies at most 32 KiB of pointers per block on 64-bit hosts. Larger blocks
+    # gave little speedup in Arrow benchmarks and copy more before early exit.
+    block_size = 4096
+    size = 0
+    for start in range(0, len(column), block_size):
+        for value in column[start : start + block_size].compressed():
+            if isinstance(value, (bytes, bytearray)):
+                size += len(value)
+            elif isinstance(value, str):
+                size += 4 * len(value)
+            elif isinstance(value, memoryview):
+                size += value.nbytes
+            if size > budget:
+                return size
+    return size
+
+
+def _estimated_payload_fits(
+    name: str, row_count: int, columns: List[MaskedArrayAny], schema: pa.Schema
+) -> bool:
+    """Check the minimum Arrow buffer size before estimating text and blob payloads."""
+    # Arrow widens int16 to int64, so source nbytes can undercount the output.
+    # Each string or binary field needs a 32-bit offset per row. The table
+    # name repeats in every row, and the schema includes the timestamp.
+    row_bytes = len(name.encode("utf-8")) + 4 + 8
+    variable_columns = []
+    for field, column in zip(list(schema)[2:], columns):
+        if pa.types.is_string(field.type) or pa.types.is_binary(field.type):
+            row_bytes += 4
+            variable_columns.append(column)
+        else:
+            row_bytes += field.type.bit_width // 8
+    remaining = _max_rows_body_bytes - row_count * row_bytes
+    if remaining < 0:
+        return False
+    # The text estimate can exceed the actual UTF-8 size. Give a single row
+    # that meets the lower bound a chance to fit in the encoded stream.
+    if row_count == 1:
+        return True
+
+    for column in variable_columns:
+        remaining -= _estimate_variable_bytes(column, remaining)
+        if remaining < 0:
+            return False
     return True
 
 
@@ -1087,20 +1117,11 @@ def _encode_arrow_batch(
     # Measure size at increasing cost. Only the complete stream proves that
     # the candidate fits in a request.
     #
-    # 1. Reject candidates whose mandatory fields alone exceed the cap.
-    # 2. Encode typed arrays and check their record batch before allocating
+    # 1. Encode typed arrays and check their record batch before allocating
     #    the IPC output buffer.
-    # 3. Count all stream bytes before returning a request body.
+    # 2. Count all stream bytes before returning a request body.
 
-    # 1. Check the mandatory fields.
-    # The name bytes, UTF-8 offset and timestamp give a lower bound before
-    # Arrow allocates buffers. Data columns and IPC framing can raise the size.
-    if len(index) * (len(name.encode("utf-8")) + 4 + 8) > _max_rows_body_bytes:
-        return None
-
-    # 2. Encode and measure the record batch.
-    if len(columns) != len(schema) - 2:
-        raise InvalidArgumentError("Column count does not match the REST table schema")
+    # 1. Encode and measure the record batch.
     try:
         arrays = [
             pa.array([name] * len(index), type=pa.string()),
@@ -1123,7 +1144,7 @@ def _encode_arrow_batch(
     if pa.ipc.get_record_batch_size(batch) > _max_rows_body_bytes:
         return None
 
-    # 3. Closing the writer adds the end marker. The record batch size
+    # 2. Closing the writer adds the end marker. The record batch size
     # excludes both that marker and the schema.
     # Calling to_pybytes() on the buffer returned by Arrow's BufferOutputStream
     # copies the entire IPC stream while the original buffer is still alive.
