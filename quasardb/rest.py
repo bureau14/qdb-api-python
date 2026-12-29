@@ -1242,8 +1242,8 @@ def _iter_arrow_requests(
     # Recursive bisection keeps each half contiguous and visits the earlier
     # half first. Every emitted body must pass its own complete IPC size check.
     # Arrow copies each string or blob, even when rows share one object.
-    # Split large payloads before allocating those buffers. For a single row,
-    # only the encoded size can tell us whether it fits.
+    # Split large payloads before allocating those buffers. Reject a single
+    # row early only when its minimum size already exceeds the limit.
     if len(columns) != len(schema) - 2:
         raise InvalidArgumentError("Column count does not match the REST table schema")
     if _estimated_payload_fits(name, len(index), columns, schema):
@@ -1263,6 +1263,16 @@ def _iter_arrow_requests(
 
 def _estimate_variable_bytes(column: MaskedArrayAny, budget: int) -> int:
     """Estimate text or blob bytes, stopping once the column exceeds the budget."""
+    if len(column) == 1:
+        # Arrow copies the entire blob before it can measure the record batch.
+        # Count only known payload bytes here. A four-byte UTF-8 estimate or
+        # NumPy's fixed-width padding could reject a row that actually fits.
+        if column.dtype.kind == "O":
+            value = column[0]
+            if isinstance(value, (bytes, bytearray, memoryview)):
+                return memoryview(value).nbytes
+        return 0
+
     if column.dtype.kind in "SU":
         # NumPy reserves four bytes per Unicode code point, enough for UTF-8.
         return column.nbytes
@@ -1305,10 +1315,6 @@ def _estimated_payload_fits(
     remaining = _max_rows_body_bytes - row_count * row_bytes
     if remaining < 0:
         return False
-    # The text estimate can exceed the actual UTF-8 size. Give a single row
-    # that meets the lower bound a chance to fit in the encoded stream.
-    if row_count == 1:
-        return True
 
     for column in variable_columns:
         remaining -= _estimate_variable_bytes(column, remaining)

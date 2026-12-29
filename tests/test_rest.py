@@ -918,6 +918,59 @@ def test_rest_writer_submits_before_next_schema_lookup(
     assert columns["n"].tolist() == [42]
 
 
+@conftest.override_cluster_endpoints(
+    transports=("rest-http",), security=("insecure",), client_modes=("sync", "async")
+)
+def test_rest_infers_mixed_columns_without_padding(
+    adapter_write, table, native_connection
+):
+    index = np.arange(4).astype("datetime64[ns]")
+    blobs = np.ma.array(
+        [b"ab\x00", 42, 17, b"x" * 500], dtype=object, mask=[False, False, True, False]
+    )
+    strings = ["é", np.int64(42), None, "x" * 500]
+    symbols = np.array(["a", 1.5, None, "b"], dtype=object)
+    adapter_write(
+        qdbnp,
+        {"the_blob": blobs, "the_string": strings, "the_symbol": symbols},
+        table.get_name(),
+        index=index,
+    )
+
+    timestamps, columns = qdbnp.read_arrays(native_connection, [table])
+    np.testing.assert_array_equal(timestamps, index)
+    assert columns["the_blob"].tolist() == [b"ab\x00", b"42", None, b"x" * 500]
+    assert columns["the_string"].tolist() == ["é", "42", None, "x" * 500]
+    assert columns["the_symbol"].tolist() == ["a", "1.5", None, "b"]
+    assert blobs.data.tolist() == [b"ab\x00", 42, 17, b"x" * 500]
+    assert strings[1] == 42
+    assert symbols[1] == 1.5
+
+
+def test_rest_writer_counts_only_visible_blob_bytes_before_encoding(monkeypatch):
+    monkeypatch.setattr(rest, "_max_rows_body_bytes", 4096)
+    schema = pa.schema(
+        [
+            ("$table", pa.string()),
+            ("$timestamp", pa.timestamp("ns")),
+            ("a", pa.binary()),
+            ("b", pa.binary()),
+        ]
+    )
+    index = np.arange(1).astype("datetime64[ns]")
+    blob = np.ma.array([b"x" * 2500], dtype=object)
+    columns = [blob, blob]
+    assert not rest._estimated_payload_fits("t", 1, columns, schema)
+    with pytest.raises(quasardb.InvalidArgumentError):
+        list(rest._iter_arrow_requests("t", index, columns, schema))
+
+    hidden = np.ma.array([b"x" * 8192], dtype=object, mask=[True])
+    (body,) = rest._iter_arrow_requests("t", index, [blob, hidden], schema)
+    batch = pa.ipc.open_stream(body).read_next_batch()
+    assert batch.column(2).to_pylist() == [b"x" * 2500]
+    assert batch.column(3).to_pylist() == [None]
+
+
 def test_rest_writer_checks_single_text_row_against_encoded_size(monkeypatch):
     cap = 4096
     monkeypatch.setattr(rest, "_max_rows_body_bytes", cap)

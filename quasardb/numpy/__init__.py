@@ -178,30 +178,40 @@ def _best_dtype_for_ctype(
     """
     accepted = write_dtypes[ctype]
     default = accepted[0]
-    if default.kind != "O" or values is None:
+    if default.kind != "O" or not isinstance(values, np.ndarray):
         return default
 
-    if isinstance(values, np.ndarray):
-        if values.dtype.kind in "SU":
-            # Keep compatible fixed-width arrays so the size estimate can use nbytes.
-            if _dtype_found(values.dtype, accepted):
-                return values.dtype
-            return default
-        if values.dtype.kind != "O":
-            # Boxing numeric arrays leaves them numeric. Use NumPy's native
-            # text conversion for string, symbol and blob destinations.
-            return _ctype_to_dtype[ctype][0]
+    if values.dtype.kind in "SU":
+        # Keep compatible fixed-width arrays so the size estimate can use nbytes.
+        return values.dtype if _dtype_found(values.dtype, accepted) else default
+    if values.dtype.kind != "O":
+        # Boxing numeric arrays leaves them numeric. Use NumPy's native
+        # text conversion for string, symbol and blob destinations.
+        return _ctype_to_dtype[ctype][0]
 
-    # Object arrays and lists can contain numbers too. Ignore masked entries
-    # so their hidden values cannot force fixed-width padding on the column.
-    mask = ma.getmask(values)
-    items = ma.getdata(values) if ma.isMA(values) else values
-    for i, value in enumerate(items):
+    return default
+
+
+def _convert_rest_numbers(
+    column: MaskedArrayAny, ctype: quasardb.ColumnType
+) -> MaskedArrayAny:
+    """Format visible numbers in a variable-length REST column."""
+    # Casting the entire column to U or S pads each row to the longest
+    # value. In S arrays, NumPy also treats trailing NULs in blobs as padding.
+    # Copy only when a conversion would otherwise change the caller's data.
+    converted = column
+    mask = ma.getmask(column)
+    for i, value in enumerate(column.data):
         if isinstance(value, (int, float, complex, np.number)) and (
             mask is ma.nomask or not mask[i]
         ):
-            return _ctype_to_dtype[ctype][0]
-    return default
+            if converted is column:
+                converted = column.copy()
+            text = str(value)
+            converted.data[i] = (
+                text.encode("ascii") if ctype == quasardb.ColumnType.Blob else text
+            )
+    return converted
 
 
 def _coerce_dtype(
@@ -258,33 +268,38 @@ def _coerce_dtype(
     return list(dtype)
 
 
-def _add_desired_dtypes(
+def _prepare_write_arrays(
     dtype: List[Optional[DType]],
     columns: List[Tuple[str, quasardb.ColumnType]],
     data: List[Any],
     write_dtypes: Dict[quasardb.ColumnType, List[DType]],
-) -> List[Optional[DType]]:
-    """
-    When infer_types=True, this function sets the 'desired' dtype for each of the columns.
-    `dtype` is expected to be the output of `_coerce_dtype`, that is, a list-like with an
-    entry for each column.
-    """
-    assert len(dtype) == len(columns)
-
-    for i in range(len(dtype)):
-        # No dtype explicitly provided by the user, otherwise we don't touch it
-        if dtype[i] is None:
-            (cname, ctype) = columns[i]
-            dtype_ = _best_dtype_for_ctype(ctype, data[i], write_dtypes)
+    infer_types: bool,
+) -> List[MaskedArrayAny]:
+    """Apply the requested or inferred dtype and mask each input column."""
+    arrays = []
+    for i, (name, ctype) in enumerate(columns):
+        infer = infer_types is True and dtype[i] is None
+        if infer:
+            dtype[i] = _best_dtype_for_ctype(ctype, data[i], write_dtypes)
             logger.debug(
                 "using inferred dtype '%s' for column '%s' with type %s",
-                dtype_,
-                cname,
+                dtype[i],
+                name,
                 ctype,
             )
-            dtype[i] = dtype_
-
-    return dtype
+        column = _ensure_ma(data[i], dtype[i])
+        # REST infers object arrays for variable-length text and blobs.
+        # When both dtypes are object, _coerce_data skips conversion, but
+        # Arrow still needs numbers formatted as strings or bytes.
+        if (
+            write_dtypes is _rest_dtypes
+            and infer
+            and dtype[i] == np.dtype("O")
+            and column.dtype.kind == "O"
+        ):
+            column = _convert_rest_numbers(column, ctype)
+        arrays.append(column)
+    return _coerce_data(arrays, dtype)
 
 
 def _is_all_masked(xs: Any) -> bool:
@@ -896,9 +911,7 @@ def _stage_arrays(
     arrays = _ensure_list(data, cinfos, write_dtypes, len(index))
     if len(arrays) != len(cinfos):
         raise InvalidDataCardinalityError(arrays, cinfos)
-    if infer_types is True:
-        dtype = _add_desired_dtypes(dtype, cinfos, arrays, write_dtypes)
-    arrays = _coerce_data(ensure_ma(arrays, dtype=dtype), dtype)
+    arrays = _prepare_write_arrays(dtype, cinfos, arrays, write_dtypes, infer_types)
     # Validate in Python while we still have the column names for dtype errors.
     _validate_dtypes(arrays, cinfos, write_dtypes)
     options["deduplicate"] = _coerce_deduplicate(
