@@ -833,13 +833,16 @@ class RestWriterData:
 
 
 class _RestWriter:
-    @staticmethod
+    _cluster: Union[RestCluster, AsyncRestCluster]
+
     def _validate_push_options(
+        self,
         push_mode: WriterPushMode,
         write_through: bool,
         retries: Union[int, RetryOptions],
         options: Dict[str, Any],
     ) -> Tuple[Union[bool, List[str]], str]:
+        self._cluster._require_open()
         if not isinstance(push_mode, WriterPushMode) or push_mode not in _push_modes:
             raise InvalidArgumentError(
                 f"REST writes do not support {push_mode} push mode"
@@ -865,13 +868,29 @@ class _RestWriter:
         return options["deduplicate"], options["deduplication_mode"]
 
     @staticmethod
-    def _rows_request(
+    def _batches(
+        data: RestWriterData,
+    ) -> Iterator[
+        Tuple[Union[RestTable, AsyncRestTable], NDArrayTime, List[MaskedArrayAny]]
+    ]:
+        """Reject empty submissions and skip batches with no rows."""
+        if not data.batches:
+            raise InvalidArgumentError("No data written to batch writer.")
+        for table, index, columns in data.batches:
+            if len(index):
+                yield table, index, columns
+
+    @staticmethod
+    def _row_requests(
+        table_name: str,
+        index: NDArrayTime,
+        columns: List[MaskedArrayAny],
         destination_columns: List[ColumnInfo],
         push_mode: WriterPushMode,
         deduplicate: Union[bool, List[str]],
         deduplication_mode: str,
-    ) -> Tuple[pa.Schema, Dict[str, Any]]:
-        """Resolve the destination types and keys for this table."""
+    ) -> Iterator[Dict[str, Any]]:
+        """Encode one table in order, applying the same deduplication keys to every slice."""
         schema = pa.schema(
             [("$table", pa.string()), ("$timestamp", pa.timestamp("ns"))]
             + [(col.name, _arrow_types[col.type]) for col in destination_columns]
@@ -904,17 +923,20 @@ class _RestWriter:
                 )
             params["deduplication-columns"] = ",".join(names)
             params["deduplication-mode"] = deduplication_mode
-        return schema, {
-            "method": "POST",
-            "url": "rows",
-            "params": params,
-            "headers": {"Content-Type": _arrow_stream},
-        }
+        for body in _iter_arrow_requests(table_name, index, columns, schema):
+            yield {
+                "method": "POST",
+                "url": "rows",
+                "params": params,
+                "headers": {"Content-Type": _arrow_stream},
+                "content": body,
+            }
+            del body
 
 
 class RestWriter(_RestWriter):
     def __init__(self, cluster: RestCluster) -> None:
-        self._cluster = cluster
+        self._cluster: RestCluster = cluster
 
     def push(
         self,
@@ -931,42 +953,35 @@ class RestWriter(_RestWriter):
         with deduplication_mode="drop" or "upsert". Omitting either keyword
         disables deduplication.
         Each row must fit in a 64 MiB request including Arrow IPC framing.
-        Earlier requests may commit if a later one fails.
+        Earlier requests may commit if a later one fails. A lost acknowledgement
+        leaves the outcome uncertain, so the writer propagates the error without
+        retrying. Zero-row batches are skipped. Passing no batches raises
+        InvalidArgumentError.
         """
-        # Each table has its own Arrow schema and may need several requests.
-        #
-        # 1. Reject options that this transport cannot honor before uploading rows.
-        # 2. Derive the schema and deduplication keys from each destination table.
-        # 3. Send that table's batches in order. A lost response leaves the
-        #    write outcome uncertain, so the writer lets the error propagate.
-
-        # 1. Check transport options.
-        self._cluster._require_open()
-        deduplicate, deduplication_mode = self._validate_push_options(
+        deduplication = self._validate_push_options(
             push_mode, write_through, retries, options
         )
-
-        # 2. Derive the destination schema and keys.
-        for table, index, columns in data.batches:
-            if not len(index):
-                continue
+        for table, index, columns in self._batches(data):
             # A foreign handle can cache a different schema for the same name.
-            # Resolve it on the writer's cluster before encoding columns in order.
             if not isinstance(table, RestTable) or table._cluster is not self._cluster:
                 table = self._cluster.table(table.get_name())
-            schema, request = self._rows_request(
-                table.list_columns(), push_mode, deduplicate, deduplication_mode
-            )
-            # 3. Send the batches in order.
-            for body in _iter_arrow_requests(table.get_name(), index, columns, schema):
-                self._cluster._send_request(dict(request, content=body))
-                # Drop the loop's reference before the iterator encodes the next body.
-                del body
+            destination_columns = table.list_columns()
+            for request in self._row_requests(
+                table.get_name(),
+                index,
+                columns,
+                destination_columns,
+                push_mode,
+                *deduplication,
+            ):
+                self._cluster._send_request(request)
+                # Release the previous body before encoding the next one.
+                del request
 
 
 class AsyncRestWriter(_RestWriter):
     def __init__(self, cluster: AsyncRestCluster) -> None:
-        self._cluster = cluster
+        self._cluster: AsyncRestCluster = cluster
 
     async def push_async(
         self,
@@ -983,43 +998,33 @@ class AsyncRestWriter(_RestWriter):
         with deduplication_mode="drop" or "upsert". Omitting either keyword
         disables deduplication.
         Each row must fit in a 64 MiB request including Arrow IPC framing.
-        Earlier requests may commit if a later one fails.
+        Earlier requests may commit if a later one fails. A lost acknowledgement
+        leaves the outcome uncertain, so the writer propagates the error without
+        retrying. Zero-row batches are skipped. Passing no batches raises
+        InvalidArgumentError.
         """
-        # Each table has its own Arrow schema and may need several requests.
-        #
-        # 1. Reject options that this transport cannot honor before uploading rows.
-        # 2. Derive the schema and deduplication keys from each destination table.
-        # 3. Send that table's batches in order. A lost response leaves the
-        #    write outcome uncertain, so the writer lets the error propagate.
-
-        # 1. Check transport options.
-        self._cluster._require_open()
-        deduplicate, deduplication_mode = self._validate_push_options(
+        deduplication = self._validate_push_options(
             push_mode, write_through, retries, options
         )
-
-        # 2. Derive the destination schema and keys.
-        for table, index, columns in data.batches:
-            if not len(index):
-                continue
+        for table, index, columns in self._batches(data):
             # A foreign handle can cache a different schema for the same name.
-            # Resolve it on the writer's cluster before encoding columns in order.
             if (
                 not isinstance(table, AsyncRestTable)
                 or table._cluster is not self._cluster
             ):
                 table = self._cluster.table(table.get_name())
-            schema, request = self._rows_request(
-                await table.list_columns_async(),
+            destination_columns = await table.list_columns_async()
+            for request in self._row_requests(
+                table.get_name(),
+                index,
+                columns,
+                destination_columns,
                 push_mode,
-                deduplicate,
-                deduplication_mode,
-            )
-            # 3. Send the batches in order.
-            for body in _iter_arrow_requests(table.get_name(), index, columns, schema):
-                await self._cluster._send_request(dict(request, content=body))
-                # Drop the loop's reference before the iterator encodes the next body.
-                del body
+                *deduplication,
+            ):
+                await self._cluster._send_request(request)
+                # Release the previous body before encoding the next one.
+                del request
 
 
 def _iter_arrow_requests(
