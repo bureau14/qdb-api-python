@@ -977,6 +977,10 @@ class RestWriterData:
             Tuple[Union[RestTable, AsyncRestTable], NDArrayTime, List[MaskedArrayAny]]
         ] = []
 
+    def empty(self) -> bool:
+        """Return True until the first append, even if that batch has zero rows."""
+        return not self.batches
+
     def append(
         self,
         table: Union[RestTable, AsyncRestTable],
@@ -1047,7 +1051,7 @@ class _RestWriter:
         Tuple[Union[RestTable, AsyncRestTable], NDArrayTime, List[MaskedArrayAny]]
     ]:
         """Reject empty submissions and skip batches with no rows."""
-        if not data.batches:
+        if data.empty():
             raise InvalidArgumentError("No data written to batch writer.")
         for table, index, columns in data.batches:
             if len(index):

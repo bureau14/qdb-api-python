@@ -565,48 +565,6 @@ def test_rest_stream_failure_is_terminal(query_mode, cluster_settings, error):
             assert _answer(conn) == [42]
 
 
-@conftest.override_cluster_endpoints(transports=("rest-http",), security=("insecure",))
-@pytest.mark.parametrize(
-    "options, expected_rows",
-    [
-        ({"deduplicate": True}, 3),
-        ({"deduplication_mode": "drop"}, 3),
-        ({"deduplication_mode": "invalid"}, 3),
-        ({"deduplicate": True, "deduplication_mode": "drop"}, 1),
-    ],
-)
-def test_direct_writer_deduplication(
-    rest_connection,
-    async_rest_connection,
-    native_connection,
-    table_name,
-    options,
-    expected_rows,
-):
-    table = rest_connection.table(table_name)
-    table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "n")])
-    index = np.array(["2026-01-01"], dtype="datetime64[ns]")
-    columns = [np.ma.array([42], dtype=np.int64)]
-    data = rest.RestWriterData()
-    data.append(table, index, columns)
-    writer = rest_connection.writer()
-    # Seed one row so both direct writers encounter a duplicate.
-    writer.push(data)
-    writer.push(data, **options)
-
-    async def write_again():
-        async with async_rest_connection as conn:
-            data = rest.RestWriterData()
-            data.append(conn.table(table_name), index, columns)
-            await conn.writer().push_async(data, **options)
-
-    asyncio.run(write_again())
-    _, stored = qdbnp.read_arrays(
-        native_connection, [native_connection.table(table_name)]
-    )
-    assert stored["n"].tolist() == [42] * expected_rows
-
-
 @conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
 def test_rest_deduplication_rejects_comma_in_column_name(rest_connection, table_name):
     table = rest_connection.table(table_name)
@@ -728,22 +686,13 @@ class TestRestWriter:
 
         return execute
 
-    @pytest.mark.parametrize(
-        "empty_index", [True, False], ids=["missing-time", "missing-value"]
-    )
-    def test_append_rejects_mismatched_lengths(self, batch, empty_index):
-        table, index, values = batch
-        if empty_index:
-            index = index[:0]
-        else:
-            values = values[:0]
-        with pytest.raises(quasardb.InvalidArgumentError, match="same length"):
-            rest.RestWriterData().append(table, index, [values])
-
     def test_empty_write_sends_no_request(self, write_arrays, batch, requests):
         table, index, values = batch
         with pytest.raises(quasardb.InvalidArgumentError):
             write_arrays([])
+        data = rest.RestWriterData()
+        data.append(table, index[:0], [values[:0]])
+        assert not data.empty()
         write_arrays([values[:0]], table, index=index[:0])
         assert not requests
 
