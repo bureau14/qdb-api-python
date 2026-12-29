@@ -164,7 +164,7 @@ def test_malformed_credentials_file(tmp_path, contents):
 
 
 @conftest.override_cluster_endpoints(
-    transports=("rest-http", "rest-https"), query_modes=("sync", "async")
+    transports=("rest-http", "rest-https"), client_modes=("sync", "async")
 )
 def test_invalid_query(rest_query):
     # The server rejects invalid SQL before the caller reads the first batch.
@@ -194,7 +194,7 @@ def test_rest_sync_lifecycle(rest_connection, cluster_settings):
 
 
 @conftest.override_cluster_endpoints(
-    transports=("rest-http", "rest-https"), query_modes=("sync", "async")
+    transports=("rest-http", "rest-https"), client_modes=("sync", "async")
 )
 @pytest.mark.parametrize(
     "query,kind",
@@ -350,12 +350,12 @@ def test_async_rest_lifecycle(async_rest_connection, cluster_settings):
 
 
 @conftest.override_cluster_endpoints(
-    transports=("rest-http", "rest-https"), query_modes=("sync", "async")
+    transports=("rest-http", "rest-https"), client_modes=("sync", "async")
 )
 @pytest.mark.parametrize(
     "recovery", [["refresh"], ["refresh", "login"]], ids=["refresh", "login"]
 )
-def test_concurrent_queries_share_refresh(cluster_settings, query_mode, recovery):
+def test_concurrent_queries_share_refresh(cluster_settings, client_mode, recovery):
     """Retry both rejected queries after one refresh, falling back to login on 401."""
     actions = []
     rejected = []
@@ -397,7 +397,7 @@ def test_concurrent_queries_share_refresh(cluster_settings, query_mode, recovery
             invalidate(conn)
             return await asyncio.gather(_answer_async(conn), _answer_async(conn))
 
-    if query_mode == "async":
+    if client_mode == "async":
         answers = asyncio.run(asyncio.wait_for(run(), timeout=10))
     else:
         both_rejected = threading.Barrier(2, timeout=10)
@@ -500,14 +500,14 @@ def test_cancel_pending_arrow_read(async_rest_connection):
 
 
 @conftest.override_cluster_endpoints(
-    transports=("rest-http",), security=("insecure",), query_modes=("sync", "async")
+    transports=("rest-http",), security=("insecure",), client_modes=("sync", "async")
 )
 @pytest.mark.parametrize(
     "error",
     [httpx.ReadTimeout, httpx.RemoteProtocolError],
     ids=["timeout", "midstream"],
 )
-def test_rest_stream_failure_is_terminal(query_mode, cluster_settings, error):
+def test_rest_stream_failure_is_terminal(client_mode, cluster_settings, error):
     class InterruptedBody(httpx.SyncByteStream, httpx.AsyncByteStream):
         def __init__(self, stream):
             self.stream = stream
@@ -550,7 +550,7 @@ def test_rest_stream_failure_is_terminal(query_mode, cluster_settings, error):
             assert responses[0].is_closed
             assert await _answer_async(conn) == [42]
 
-    if query_mode == "async":
+    if client_mode == "async":
         asyncio.run(run())
     else:
         with quasardb.RestCluster(**cluster_settings) as conn:
@@ -615,19 +615,50 @@ def test_rest_write_resolves_table_from_closed_connection(
     assert columns["n"].tolist() == [1]
 
 
-@conftest.override_cluster_endpoints(transports=("rest-http",), security=("secure",))
-def test_rest_write_refreshes_token_and_inserts_once(
-    rest_connection, native_connection, table_name
-):
-    conn = rest_connection
-    table = conn.table(table_name)
+@pytest.fixture
+def write_rows(request, client_mode, cluster_settings, native_connection, table_name):
+    table = native_connection.table(table_name)
     table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "n")])
-    table.list_columns()
+
+    if client_mode == "sync":
+        conn = request.getfixturevalue("rest_connection")
+        target = conn.table(table_name)
+        target.list_columns()
+
+    # Prime the schema before observing responses or expiring the token.
+    def observe(conn, hook, expire):
+        conn._client.event_hooks["response"] = [hook]
+        if expire:
+            conn._auth.tokens["access_token"] = "expired"
+
+    async def write_async(values, index, on_response, expire):
+        async def hook(response):
+            on_response(response)
+
+        async with quasardb.AsyncRestCluster(**cluster_settings) as conn:
+            target = conn.table(table_name)
+            await target.list_columns_async()
+            observe(conn, hook, expire)
+            await qdbnp.write_arrays_async([values], conn, target, index=index)
+
+    def write(values, index, on_response, *, expire=False):
+        if client_mode == "async":
+            return asyncio.run(write_async(values, index, on_response, expire))
+        observe(conn, on_response, expire)
+        qdbnp.write_arrays([values], conn, target, index=index)
+
+    return write
+
+
+@conftest.override_cluster_endpoints(
+    transports=("rest-http",), security=("secure",), client_modes=("sync", "async")
+)
+def test_rest_write_refreshes_token_and_inserts_once(
+    write_rows, native_connection, table_name
+):
     responses = []
-    conn._client.event_hooks["response"].append(responses.append)
-    conn._auth.tokens["access_token"] = "expired"
     index = np.array(["2026-01-01"], dtype="datetime64[ns]")
-    qdbnp.write_arrays([np.array([2])], conn, table, index=index)
+    write_rows(np.array([2]), index, responses.append, expire=True)
     assert [r.request.url.path.split("/")[-1] for r in responses] == [
         "rows",
         "refresh",
@@ -641,7 +672,9 @@ def test_rest_write_refreshes_token_and_inserts_once(
     assert columns["n"].tolist() == [2]
 
 
-@conftest.override_cluster_endpoints(transports=("rest-https",), security=("secure",))
+@conftest.override_cluster_endpoints(
+    transports=("rest-https",), security=("secure",), client_modes=("sync", "async")
+)
 @conftest.override_cdtypes(np.dtype("int64"))
 @conftest.override_sparsify("none")
 @conftest.override_row_count(1)
@@ -659,27 +692,27 @@ class TestRestWriter:
         rest_connection._client.event_hooks["request"].append(requests.append)
         return requests
 
-    @pytest.fixture(params=["sync", "async"])
-    def write_mode(self, request):
-        return request.param
-
-    @pytest.fixture
-    def write_arrays(self, write_mode, rest_connection, cluster_settings, requests):
+    async def _observe_writes(self, conn, table, requests):
         async def record(req):
             requests.append(req)
 
+        # Prime the schema before recording requests, as batch does for sync.
+        target = None
+        if table is not None:
+            target = conn.table(table.get_name())
+            await target.list_columns_async()
+        conn._client.event_hooks["request"].append(record)
+        return target
+
+    @pytest.fixture
+    def write_arrays(self, client_mode, rest_connection, cluster_settings, requests):
         def execute(data, table=None, **options):
-            if write_mode == "sync":
+            if client_mode == "sync":
                 return qdbnp.write_arrays(data, rest_connection, table, **options)
 
             async def run():
                 async with quasardb.AsyncRestCluster(**cluster_settings) as conn:
-                    # Prime the schema before recording requests, as batch does for sync.
-                    target = None
-                    if table is not None:
-                        target = conn.table(table.get_name())
-                        await target.list_columns_async()
-                    conn._client.event_hooks["request"].append(record)
+                    target = await self._observe_writes(conn, table, requests)
                     return await qdbnp.write_arrays_async(data, conn, target, **options)
 
             return asyncio.run(run())
@@ -722,12 +755,12 @@ class TestRestWriter:
         ],
     )
     def test_rejects_unsupported_options(
-        self, write_mode, write_arrays, batch, requests, options
+        self, client_mode, write_arrays, batch, requests, options
     ):
         table, index, values = batch
         # Python rejects unknown async keywords before the REST writer checks push_mode.
         error = quasardb.InvalidArgumentError
-        if write_mode == "async" and options.keys() - {"push_mode"}:
+        if client_mode == "async" and options.keys() - {"push_mode"}:
             error = TypeError
         with pytest.raises(error):
             write_arrays([values], table, index=index, **options)
@@ -743,13 +776,29 @@ class TestRestWriter:
         ids=["null-mode", "null-keys", "invalid-mode"],
     )
     def test_rejects_invalid_deduplication(
-        self, rest_connection, batch, requests, options
+        self,
+        client_mode,
+        rest_connection,
+        async_rest_connection,
+        batch,
+        requests,
+        options,
     ):
         table, index, values = batch
         data = rest.RestWriterData()
-        data.append(table, index, [values])
+
+        async def run():
+            async with async_rest_connection as conn:
+                target = await self._observe_writes(conn, table, requests)
+                data.append(target, index, [values])
+                await conn.writer().push_async(data, **options)
+
         with pytest.raises(quasardb.InvalidArgumentError):
-            rest_connection.writer().push(data, **options)
+            if client_mode == "async":
+                asyncio.run(run())
+            else:
+                data.append(table, index, [values])
+                rest_connection.writer().push(data, **options)
         assert not requests
 
     def test_sends_push_mode(self, write_arrays, batch, requests, push_mode):
@@ -758,13 +807,15 @@ class TestRestWriter:
         assert requests[-1].url.params["push-mode"] == push_mode.name.lower()
 
 
-@conftest.override_cluster_endpoints(transports=("rest-http",), security=("secure",))
+@conftest.override_cluster_endpoints(
+    transports=("rest-http",), security=("secure",), client_modes=("sync", "async")
+)
 def test_rest_split_write_stops_after_lost_ack(
-    rest_connection, table_name, monkeypatch, native_connection
+    write_rows, table_name, monkeypatch, native_connection
 ):
     # Let the server commit the second batch, then interrupt the real response.
     # The writer must stop here because replaying the batch could duplicate rows.
-    class LostAck(httpx.SyncByteStream):
+    class LostAck(httpx.SyncByteStream, httpx.AsyncByteStream):
         def __init__(self, stream):
             self.stream = stream
 
@@ -775,10 +826,14 @@ def test_rest_split_write_stops_after_lost_ack(
         def close(self):
             self.stream.close()
 
-    conn = rest_connection
-    table = conn.table(table_name)
-    table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "n")])
-    table.list_columns()
+        async def __aiter__(self):
+            async for chunk in self.stream:
+                yield chunk
+            raise httpx.ReadTimeout("lost acknowledgement")
+
+        async def aclose(self):
+            await self.stream.aclose()
+
     index = np.arange(128).astype("datetime64[ns]") + np.datetime64(
         "2026-01-01", "ns"
     ).astype(np.int64)
@@ -790,10 +845,9 @@ def test_rest_split_write_stops_after_lost_ack(
         if len(responses) == 2:
             response.stream = LostAck(response.stream)
 
-    conn._client.event_hooks["response"].append(interrupt_second)
     monkeypatch.setattr(rest, "_max_rows_body_bytes", 1024)
     with pytest.raises(httpx.ReadTimeout, match="lost acknowledgement"):
-        qdbnp.write_arrays([values], conn, table, index=index)
+        write_rows(values, index, interrupt_second)
     assert len(responses) == 2
     assert all(r.is_closed for r in responses)
     uploaded = []
@@ -811,7 +865,7 @@ def test_rest_split_write_stops_after_lost_ack(
     assert columns["n"].tolist() == uploaded == list(range(len(uploaded)))
     monkeypatch.setattr(rest, "_max_rows_body_bytes", 1)
     with pytest.raises(quasardb.InvalidArgumentError, match="single row"):
-        qdbnp.write_arrays([values[:1]], conn, table, index=index[:1])
+        write_rows(values[:1], index[:1], interrupt_second)
     assert len(responses) == 2
 
 
