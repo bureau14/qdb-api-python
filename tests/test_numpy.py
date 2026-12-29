@@ -237,6 +237,12 @@ def test_provide_index_as_dict_has_no_side_effects_sc16279(
 
 
 @conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+def test_write_requires_index(adapter_write, table):
+    with pytest.raises(RuntimeError, match="Invalid index: no index provided."):
+        adapter_write(qdbnp, {"the_int64": np.array([42])}, table)
+
+
+@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
 @pytest.mark.parametrize(
     "options,error",
     [
