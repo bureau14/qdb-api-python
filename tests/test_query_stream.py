@@ -112,7 +112,7 @@ def test_stream_query_batching_contract(
 
 
 @conftest.override_cluster_endpoints(
-    transports=("rest-http", "rest-https"), query_modes=("sync", "async")
+    transports=("rest-http", "rest-https"), client_modes=("sync", "async")
 )
 @pytest.mark.parametrize(
     ("reader_batch_size", "row_count"),
@@ -342,7 +342,7 @@ def test_stream_query_mixed_type_column_raises(
 # numpy layer
 
 
-@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
 @pytest.mark.parametrize("value_type", all_value_types)
 def test_qdbnp_stream_query_equals_query(
     adapter_query, qdbd_connection, value_type, native_connection, table, intervals
@@ -374,7 +374,7 @@ def test_qdbnp_stream_query_equals_query(
     assert_ma_equal(cols[column_name], expected_cols[column_name])
 
 
-@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
 def test_qdbnp_stream_query_default_index_is_offset_aware(
     adapter_query, qdbd_connection, native_connection, table, intervals
 ):
@@ -401,7 +401,7 @@ def test_qdbnp_stream_query_default_index_is_offset_aware(
     np.testing.assert_array_equal(np.concatenate(idx_batches), np.arange(row_count))
 
 
-@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
 def test_qdbnp_stream_query_named_index(
     adapter_query, qdbd_connection, native_connection, table, intervals
 ):
@@ -425,7 +425,7 @@ def test_qdbnp_stream_query_named_index(
     np.testing.assert_array_equal(np.concatenate(idx_batches), expected_idx)
 
 
-@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
 def test_qdbnp_stream_query_dict_and_list_shapes(
     adapter_query, qdbd_connection, native_connection, table, intervals
 ):
@@ -449,7 +449,7 @@ def test_qdbnp_stream_query_dict_and_list_shapes(
         assert len(cols) == 1
 
 
-@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
 def test_qdbnp_stream_query_empty_result_yields_zero_batches(adapter_query, table):
     query = 'SELECT * FROM "{}" IN RANGE(2016-01-01, 2016-12-12)'.format(
         table.get_name()
@@ -540,7 +540,7 @@ def test_qdbpd_query_equals_stream_query_concat(
 
 
 # Contract: stream/concat equivalence holds for every column value type.
-@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
 @pytest.mark.parametrize("value_type", all_value_types)
 def test_qdbpd_query_all_value_types(
     adapter_query, qdbd_connection, value_type, native_connection, table, intervals
@@ -575,7 +575,7 @@ def test_qdbpd_query_all_value_types(
 
 # Contract: the default index is a running 0..n-1 named "$index" that
 # continues across batches.
-@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
 def test_qdbpd_stream_query_default_index(
     adapter_query, qdbd_connection, native_connection, table, intervals
 ):
@@ -609,7 +609,7 @@ def test_qdbpd_stream_query_default_index(
 
 # Contract: a named index column becomes the DataFrame index and is removed
 # from the columns.
-@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
 def test_qdbpd_stream_query_named_index(
     adapter_query, qdbd_connection, native_connection, table, intervals
 ):
@@ -630,7 +630,7 @@ def test_qdbpd_stream_query_named_index(
 
 # Contract: an empty result streams zero DataFrames, while query() preserves
 # the legacy empty shape (empty frame with named index).
-@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
+@conftest.override_cluster_endpoints(client_modes=("sync", "async"))
 def test_qdbpd_query_empty_result(adapter_query, table):
     query = 'SELECT * FROM "{}" IN RANGE(2016-01-01, 2016-12-12)'.format(
         table.get_name()

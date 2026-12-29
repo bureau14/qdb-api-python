@@ -1,6 +1,7 @@
 # pylint: disable=C0103,C0111,C0302,W0212
 import datetime
 import pytest
+import conftest
 import numpy as np
 import quasardb
 
@@ -73,24 +74,36 @@ def test_column_info_repr(column_name):
     assert "symbol" in str(symbol)
 
 
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_list_columns_throws_when_table_does_not_exist(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     with pytest.raises(quasardb.AliasNotFoundError):
         table.list_columns()
 
 
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_has_ttl_throws_when_table_does_not_exist(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     with pytest.raises(quasardb.AliasNotFoundError):
         table.has_ttl()
 
 
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_get_ttl_throws_when_table_does_not_exist(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     with pytest.raises(quasardb.AliasNotFoundError):
         table.get_ttl()
 
 
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_create_without_columns(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     table.create([])
@@ -98,6 +111,9 @@ def test_create_without_columns(qdbd_connection, entry_name):
     assert len(table.list_columns()) == 0
 
 
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_create_with_shard_size_less_than_1_millisecond_throws(
     qdbd_connection, entry_name
 ):
@@ -106,12 +122,18 @@ def test_create_with_shard_size_less_than_1_millisecond_throws(
         table.create([], datetime.timedelta(milliseconds=0))
 
 
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_create_with_shard_size_of_1_millisecond(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     table.create([], datetime.timedelta(milliseconds=1))
     assert len(table.list_columns()) == 0
 
 
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_create_with_shard_size_of_1_day(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     table.create([], datetime.timedelta(hours=24))
@@ -119,6 +141,9 @@ def test_create_with_shard_size_of_1_day(qdbd_connection, entry_name):
     assert table.get_shard_size() == datetime.timedelta(hours=24)
 
 
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_create_with_shard_size_of_4_weeks(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     table.create([], datetime.timedelta(weeks=4))
@@ -126,6 +151,9 @@ def test_create_with_shard_size_of_4_weeks(qdbd_connection, entry_name):
     assert table.get_shard_size() == datetime.timedelta(weeks=4)
 
 
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_create_with_shard_size_of_more_than_1_year(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     table.create([], datetime.timedelta(weeks=52))
@@ -133,6 +161,9 @@ def test_create_with_shard_size_of_more_than_1_year(qdbd_connection, entry_name)
     assert table.get_shard_size() == datetime.timedelta(weeks=52)
 
 
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_has_ttl_returns_false_when_no_ttl_set(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     table.create([])
@@ -140,6 +171,9 @@ def test_has_ttl_returns_false_when_no_ttl_set(qdbd_connection, entry_name):
     assert table.has_ttl() == False
 
 
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_get_ttl_returns_zero_when_no_ttl_set(qdbd_connection, entry_name):
     table = qdbd_connection.table(entry_name)
     table.create([])
@@ -148,15 +182,29 @@ def test_get_ttl_returns_zero_when_no_ttl_set(qdbd_connection, entry_name):
     assert table.get_ttl() == datetime.timedelta(0)
 
 
-def test_get_ttl_returns_ttl_when_ttl_set(qdbd_connection, entry_name, shard_size, ttl):
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
+def test_get_ttl_returns_ttl_when_ttl_set(
+    qdbd_connection, native_connection, entry_name, shard_size, ttl
+):
+    # REST can read the TTL but cannot set it during creation (QDB-20791).
+    native_connection.table(entry_name).create([], shard_size=shard_size, ttl=ttl)
     table = qdbd_connection.table(entry_name)
-    table.create([], shard_size=shard_size, ttl=ttl)
 
     assert table.has_ttl() == True
     assert table.get_ttl() == ttl
 
 
-def test_table_layout(table):
+@pytest.fixture
+def endpoint_table(qdbd_connection, entry_name):
+    return conftest._create_table(qdbd_connection, entry_name)
+
+
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
+def test_table_layout(endpoint_table):
     """
     We have hard-coded a certain table layout, this test ensures that this is true.
     """
@@ -169,21 +217,46 @@ def test_table_layout(table):
         ("the_symbol", quasardb.ColumnType.Symbol),
     ]
 
-    col_list = table.list_columns()
+    col_list = endpoint_table.list_columns()
     got = [(c.name, c.type) for c in col_list]
 
     assert expected == got
 
 
-def test_column_lookup(table):
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
+def test_column_lookup(endpoint_table):
+    table = endpoint_table
     assert table.column_index_by_id("the_double") == 0
     assert table.column_index_by_id("the_blob") == 1
     assert table.column_index_by_id("the_string") == 2
     assert table.column_index_by_id("the_int64") == 3
     assert table.column_index_by_id("the_ts") == 4
 
+    for index, col in enumerate(table.list_columns()):
+        assert table.column_index_by_id(col.name) == index
+        assert table.column_id_by_index(index) == col.name
+        assert table.column_type_by_id(col.name) == col.type
+        assert table.column_type_by_index(index) == col.type
+        info = table.column_info_by_index(index)
+        assert (info.name, info.type, info.symtable) == (
+            col.name,
+            col.type,
+            col.symtable,
+        )
+
     with pytest.raises(quasardb.Error):
         table.column_index_by_id("foobar")
+    with pytest.raises(quasardb.Error):
+        table.column_type_by_id("foobar")
+    with pytest.raises(quasardb.Error):
+        table.column_info_by_index(len(table.list_columns()))
+    assert table.column_id_by_index(np.int64(0)) == "the_double"
+    with pytest.raises(TypeError):
+        table.column_info_by_index(0.5)
+    with pytest.raises(TypeError):
+        table.column_info_by_index(-1)
 
     with pytest.raises(TypeError):
         table.column_index_by_id(None)
@@ -192,9 +265,40 @@ def test_column_lookup(table):
         table.column_index_by_id()
 
 
-def test_cannot_double_create(table, entry_name):
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
+def test_cannot_double_create(endpoint_table, entry_name):
     with pytest.raises(quasardb.AliasAlreadyExistsError):
-        table.create([quasardb.ColumnInfo(quasardb.ColumnType.Double, entry_name)])
+        endpoint_table.create(
+            [quasardb.ColumnInfo(quasardb.ColumnType.Double, entry_name)]
+        )
+
+
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
+def test_retrieve_metadata_after_recreation(
+    qdbd_connection, native_connection, table_name
+):
+    table = qdbd_connection.table(table_name)
+    table.retrieve_metadata()
+    table.create([])
+    assert table.list_columns() == []
+
+    # A different handle can replace the whole table under the same name.
+    native = native_connection.table(table_name)
+    native.remove()
+    shard_size = datetime.timedelta(hours=1)
+    ttl = datetime.timedelta(days=7)
+    native.create(
+        [quasardb.ColumnInfo(quasardb.ColumnType.Int64, "n")], shard_size, ttl
+    )
+    assert table.list_columns() == []
+    table.retrieve_metadata()
+    assert table.column_id_by_index(0) == "n"
+    assert table.get_shard_size() == shard_size
+    assert table.get_ttl() == ttl
 
 
 def _double_col_name(table):

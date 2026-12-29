@@ -1,7 +1,9 @@
 # pylint: disable=C0103,C0111,C0302,W0212
 from builtins import range as xrange, int as long  # pylint: disable=W0622
 from functools import reduce  # pylint: disable=W0622
+import asyncio
 import datetime
+import conftest
 import test_table as tslib
 from time import sleep
 
@@ -338,6 +340,92 @@ def test_write_through_flag_throws_when_incorrect(qdbd_connection, table):
     writer.start_row(table, np.datetime64("2020-01-01T00:00:00", "ns"))
     with pytest.raises(quasardb.InvalidArgumentError):
         writer.push(write_through="wrong!")
+
+
+@pytest.fixture
+def int64_table(qdbd_connection, table_name):
+    table = qdbd_connection.table(table_name)
+    table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "n")])
+    return table
+
+
+def _writer_data(table):
+    if isinstance(table, quasardb.Table):
+        return quasardb.WriterData()
+    from quasardb.rest import RestWriterData
+
+    return RestWriterData()
+
+
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
+@pytest.mark.parametrize(
+    "empty_index", [True, False], ids=["missing-time", "missing-value"]
+)
+def test_append_rejects_mismatched_lengths(int64_table, empty_index):
+    index = np.array(["2026-01-01"], dtype="datetime64[ns]")
+    values = np.ma.array([42], dtype=np.int64)
+    if empty_index:
+        index = index[:0]
+    else:
+        values = values[:0]
+    with pytest.raises(quasardb.InvalidArgumentError, match="same length"):
+        _writer_data(int64_table).append(int64_table, index, [values])
+
+
+async def _push_duplicate_async(cluster_settings, table_name, index, columns, options):
+    async with quasardb.AsyncRestCluster(**cluster_settings) as conn:
+        table = conn.table(table_name)
+        data = _writer_data(table)
+        data.append(table, index, columns)
+        await conn.writer().push_async(data, **options)
+
+
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"),
+    security=("insecure",),
+    client_modes=("sync", "async"),
+)
+@pytest.mark.parametrize(
+    "options, expected_rows",
+    [
+        ({"deduplicate": True}, 3),
+        ({"deduplication_mode": "drop"}, 3),
+        ({"deduplication_mode": "invalid"}, 3),
+        ({"deduplicate": True, "deduplication_mode": "drop"}, 1),
+    ],
+)
+def test_direct_writer_deduplication(
+    qdbd_connection,
+    client_mode,
+    cluster_settings,
+    native_connection,
+    int64_table,
+    options,
+    expected_rows,
+):
+    index = np.array(["2026-01-01"], dtype="datetime64[ns]")
+    columns = [np.ma.array([42], dtype=np.int64)]
+    data = _writer_data(int64_table)
+    assert data.empty()
+    data.append(int64_table, index, columns)
+    assert not data.empty()
+    writer = qdbd_connection.writer()
+    # Seed a row before either writer attempts to insert a duplicate.
+    writer.push(data)
+    writer.push(data, **options)
+
+    name = int64_table.get_name()
+    if client_mode == "async":
+        asyncio.run(
+            _push_duplicate_async(cluster_settings, name, index, columns, options)
+        )
+    else:
+        writer.push(data, **options)
+
+    _, stored = qdbnp.read_arrays(native_connection, [native_connection.table(name)])
+    assert stored["n"].tolist() == [42] * expected_rows
 
 
 # generative tests

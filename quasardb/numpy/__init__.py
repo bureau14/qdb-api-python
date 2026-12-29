@@ -32,6 +32,7 @@ import logging
 import time
 import warnings
 from typing import (
+    TYPE_CHECKING,
     Any,
     AsyncGenerator,
     Dict,
@@ -57,10 +58,16 @@ from quasardb.typing import (
     RangeSet,
 )
 
+if TYPE_CHECKING:
+    from quasardb.rest import AsyncRestTable, AsyncRestWriter, RestTable, RestWriter
+
 logger = logging.getLogger("quasardb.numpy")
 
 
 TableLike = Union[str, Table]
+WriteTable = Union[Table, "RestTable"]
+WriteTableLike = Union[TableLike, "RestTable", "AsyncRestTable"]
+WriteWriter = Union[Writer, "RestWriter"]
 IndexedMaskedArrays = Tuple[NDArrayTime, Dict[str, MaskedArrayAny]]
 
 
@@ -137,9 +144,8 @@ class InvalidDataCardinalityError(ValueError):
         )
 
 
-# Based on QuasarDB column types, which dtype do we accept?
-# First entry will always be the 'preferred' dtype, other ones
-# those that we can natively convert in native code.
+# Native inference defaults to the first dtype for each column type.
+# The C++ writer can convert the remaining dtypes directly.
 _ctype_to_dtype: Dict[quasardb.ColumnType, List[DType]] = {
     quasardb.ColumnType.String: [np.dtype("U")],
     quasardb.ColumnType.Symbol: [np.dtype("U")],
@@ -150,16 +156,62 @@ _ctype_to_dtype: Dict[quasardb.ColumnType, List[DType]] = {
 }
 
 
-def _best_dtype_for_ctype(ctype: quasardb.ColumnType) -> DType:
-    """
-    Returns the 'best' DType for a certain column type. For example, for blobs, even
-    though we accept py::bytes, prefer bytestrings (as they are faster to read in c++).
-    """
-    possible_dtypes = _ctype_to_dtype[ctype]
-    assert len(possible_dtypes) > 0
+# Arrow accepts variable-length values directly. Fixed-width NumPy strings
+# pad every row to the longest value and lose trailing NUL bytes in blobs.
+_rest_dtypes = {
+    **_ctype_to_dtype,
+    quasardb.ColumnType.String: [np.dtype("O"), np.dtype("U")],
+    quasardb.ColumnType.Symbol: [np.dtype("O"), np.dtype("U")],
+    quasardb.ColumnType.Blob: [np.dtype("O"), np.dtype("S")],
+}
 
-    # By convention, the first entry is the preferred one
-    return possible_dtypes[0]
+
+def _best_dtype_for_ctype(
+    ctype: quasardb.ColumnType,
+    values: Any,
+    write_dtypes: Dict[quasardb.ColumnType, List[DType]],
+) -> DType:
+    """Choose the NumPy dtype for a column when the caller omits it.
+
+    The native writer reads fixed-width blobs faster. REST prefers object
+    arrays for variable-length text and blobs to avoid padding.
+    """
+    accepted = write_dtypes[ctype]
+    default = accepted[0]
+    if default.kind != "O" or not isinstance(values, np.ndarray):
+        return default
+
+    if values.dtype.kind in "SU":
+        # Keep compatible fixed-width arrays so the size estimate can use nbytes.
+        return values.dtype if _dtype_found(values.dtype, accepted) else default
+    if values.dtype.kind != "O":
+        # Boxing numeric arrays leaves them numeric. Use NumPy's native
+        # text conversion for string, symbol and blob destinations.
+        return _ctype_to_dtype[ctype][0]
+
+    return default
+
+
+def _convert_rest_numbers(
+    column: MaskedArrayAny, ctype: quasardb.ColumnType
+) -> MaskedArrayAny:
+    """Format visible numbers in a variable-length REST column."""
+    # Casting the entire column to U or S pads each row to the longest
+    # value. In S arrays, NumPy also treats trailing NULs in blobs as padding.
+    # Copy only when a conversion would otherwise change the caller's data.
+    converted = column
+    mask = ma.getmask(column)
+    for i, value in enumerate(column.data):
+        if isinstance(value, (int, float, complex, np.number)) and (
+            mask is ma.nomask or not mask[i]
+        ):
+            if converted is column:
+                converted = column.copy()
+            text = str(value)
+            converted.data[i] = (
+                text.encode("ascii") if ctype == quasardb.ColumnType.Blob else text
+            )
+    return converted
 
 
 def _coerce_dtype(
@@ -216,30 +268,38 @@ def _coerce_dtype(
     return list(dtype)
 
 
-def _add_desired_dtypes(
-    dtype: List[Optional[DType]], columns: List[Tuple[str, quasardb.ColumnType]]
-) -> List[Optional[DType]]:
-    """
-    When infer_types=True, this function sets the 'desired' dtype for each of the columns.
-    `dtype` is expected to be the output of `_coerce_dtype`, that is, a list-like with an
-    entry for each column.
-    """
-    assert len(dtype) == len(columns)
-
-    for i in range(len(dtype)):
-        # No dtype explicitly provided by the user, otherwise we don't touch it
-        if dtype[i] is None:
-            (cname, ctype) = columns[i]
-            dtype_ = _best_dtype_for_ctype(ctype)
+def _prepare_write_arrays(
+    dtype: List[Optional[DType]],
+    columns: List[Tuple[str, quasardb.ColumnType]],
+    data: List[Any],
+    write_dtypes: Dict[quasardb.ColumnType, List[DType]],
+    infer_types: bool,
+) -> List[MaskedArrayAny]:
+    """Apply the requested or inferred dtype and mask each input column."""
+    arrays = []
+    for i, (name, ctype) in enumerate(columns):
+        infer = infer_types is True and dtype[i] is None
+        if infer:
+            dtype[i] = _best_dtype_for_ctype(ctype, data[i], write_dtypes)
             logger.debug(
-                "using default dtype '%s' for column '%s' with type %s",
-                dtype_,
-                cname,
+                "using inferred dtype '%s' for column '%s' with type %s",
+                dtype[i],
+                name,
                 ctype,
             )
-            dtype[i] = dtype_
-
-    return dtype
+        column = _ensure_ma(data[i], dtype[i])
+        # REST infers object arrays for variable-length text and blobs.
+        # When both dtypes are object, _coerce_data skips conversion, but
+        # Arrow still needs numbers formatted as strings or bytes.
+        if (
+            write_dtypes is _rest_dtypes
+            and infer
+            and dtype[i] == np.dtype("O")
+            and column.dtype.kind == "O"
+        ):
+            column = _convert_rest_numbers(column, ctype)
+        arrays.append(column)
+    return _coerce_data(arrays, dtype)
 
 
 def _is_all_masked(xs: Any) -> bool:
@@ -295,12 +355,14 @@ def _dtype_found(needle: DType, haystack: List[DType]) -> bool:
 
 
 def _validate_dtypes(
-    data: List[Any], columns: List[Tuple[str, quasardb.ColumnType]]
+    data: List[Any],
+    columns: List[Tuple[str, quasardb.ColumnType]],
+    write_dtypes: Dict[quasardb.ColumnType, List[DType]],
 ) -> None:
     errors = list()
 
     for data_, (cname, ctype) in zip(data, columns):
-        expected_ = _ctype_to_dtype[ctype]
+        expected_ = write_dtypes[ctype]
 
         logger.debug("data_.dtype = %s, expected_ = %s", data_.dtype, expected_)
 
@@ -455,26 +517,11 @@ def _coerce_data(
     return data
 
 
-def _probe_length(
-    xs: Union[Dict[Any, NDArrayAny], Iterable[NDArrayAny]],
-) -> Optional[int]:
-    """
-    Returns the length of the first non-null array in `xs`, or None if all arrays
-    are null.
-    """
-    if isinstance(xs, dict):
-        return _probe_length(xs.values())
-
-    for x in xs:
-        if x is not None:
-            return x.size
-
-    return None
-
-
 def _ensure_list(
     xs: Union[List[Any], Dict[Any, Any], NDArrayAny],
     cinfos: List[Tuple[str, quasardb.ColumnType]],
+    write_dtypes: Dict[quasardb.ColumnType, List[DType]],
+    row_count: int,
 ) -> List[Any]:
     """
     If input data is a dict, ensures it's converted to a list with the correct
@@ -493,31 +540,16 @@ def _ensure_list(
     # As we only accept list-likes or dicts as input data, it *must* be a dict at this
     # point
     assert isinstance(xs, dict)
+    # A frame with no matching columns must not silently insert all-null rows.
+    if not xs or all(value is None for value in xs.values()):
+        raise ValueError("No data arrays provided")
 
-    logger.debug("data was provided as dict, coercing to list")
-
-    # As we may have non-existing keys, we would like to initialize those as a masked
-    # array with all elements masked. In those cases, though, we need to know the size
-    # of the array.
-    n = _probe_length(xs)
-
-    if n is None:
-        logger.error("Unable to probe length: provided arrays: %s", xs)
-        raise ValueError("Unable to probe array length: all provided arrays None?")
-
-    ret = list()
-
-    for i in range(len(cinfos)):
-        (cname, ctype) = cinfos[i]
-
-        xs_ = None
-        if cname in xs:
-            xs_ = xs[cname]
+    ret = []
+    for name, ctype in cinfos:
+        if name in xs:
+            ret.append(xs[name])
         else:
-            xs_ = ma.masked_all(n, dtype=_best_dtype_for_ctype(ctype))
-
-        ret.append(xs_)
-
+            ret.append(ma.masked_all(row_count, dtype=write_dtypes[ctype][0]))
     return ret
 
 
@@ -759,163 +791,59 @@ def stream_arrays(
             yield _reader_batch_to_arrays(batch)
 
 
-def write_arrays(
-    data: Any,
-    cluster: quasardb.Cluster,
-    table: Optional[Union[str, Table]] = None,
+def _validate_write_connection(
+    cluster, writer, *, asynchronous: bool
+) -> Union[ClusterConnection, quasardb.AsyncRestCluster]:
+    """Check the writer type and REST connection ownership before table creation."""
+    conn = quasardb.pool.unwrap(cluster)
+    if isinstance(conn, Cluster):
+        if asynchronous:
+            raise quasardb.InvalidArgumentError("Async writes require AsyncRestCluster")
+        _type_check(writer, "writer", Writer)
+        return conn
+
+    from quasardb.rest import AsyncRestCluster, AsyncRestWriter, RestCluster, RestWriter
+
+    if asynchronous:
+        connection_type, writer_type = AsyncRestCluster, AsyncRestWriter
+    else:
+        connection_type, writer_type = RestCluster, RestWriter
+    _type_check(conn, "cluster", connection_type, allow_none=False)
+    _type_check(writer, "writer", writer_type)
+    # A writer from another REST connection would submit rows there even
+    # though pandas creates tables on the supplied connection.
+    if writer is not None and writer._cluster is not conn:
+        raise quasardb.InvalidArgumentError(
+            f"Expected {writer_type.__name__} from the writing connection"
+        )
+    return conn
+
+
+def _write_options(
+    data,
+    table,
     *,
-    dtype: Optional[
-        Union[DType, Dict[str, Optional[DType]], List[Optional[DType]]]
-    ] = None,
-    index: Optional[NDArrayTime] = None,
-    # TODO: Set the default push_mode after removing _async, fast and truncate
-    push_mode: Optional[quasardb.WriterPushMode] = None,
-    _async: bool = False,
-    fast: bool = False,
-    truncate: Union[bool, Tuple[Any, ...]] = False,
-    truncate_range: Optional[Tuple[Any, ...]] = None,
-    deduplicate: Union[bool, str, List[str]] = False,
-    deduplication_mode: str = "drop",
-    infer_types: bool = True,
-    writer: Optional[Writer] = None,
-    write_through: bool = True,
-    retries: Union[int, quasardb.RetryOptions] = 3,
-    # We accept additional kwargs that will be passed through the writer.push() methods
-    **kwargs: Any,
-) -> List[Table]:
-    """
-    Write multiple aligned numpy arrays to a table.
-
-    Parameters:
-    -----------
-
-    data: Iterable of np.array, or dict-like of str:np.array
-      Numpy arrays to write into the database. Can either be a list of numpy arrays,
-      in which case they are expected to be in the same order as table.list_columns(),
-      and an array is provided for each of the columns. If `index` is None, the first
-      array will be assumed to be an index with dtype `datetime64[ns]`.
-
-      Alternatively, a dict of key/values may be provided, where the key is expected
-      to be a table column label, and the value is expected to be a np.array. If present,
-      a column with label '$timestamp' will be used as the index.
-
-      In all cases, all numpy arrays are expected to be of exactly the same length as the
-      index.
-
-    cluster: quasardb.Cluster
-      Active connection to the QuasarDB cluster
-
-    table: quasardb.Table or str
-      Either a string or a reference to a QuasarDB Timeseries table object.
-      For example, 'my_table' or cluster.table('my_table') are both valid values.
-
-      Defaults to False.
-
-    index: optional np.array with dtype datetime64[ns]
-      Optionally explicitly provide an array as the $timestamp index. If not provided,
-      the first array provided to `data` will be used as the index.
-
-    dtype: optional dtype, list of dtype, or dict of dtype
-      Optional data type to force. If a single dtype, will force that dtype to all
-      columns. If list-like, will map dtypes to dataframe columns by their offset.
-      If dict-like, will map dtypes to dataframe columns by their label.
-
-      If a dtype for a column is provided in this argument, and infer_types is also
-      True, this argument takes precedence.
-
-    deduplicate: bool or list[str]
-      Enables server-side deduplication of data when it is written into the table.
-      When True, automatically deduplicates rows when all values of a row are identical.
-      When a list of strings is provided, deduplicates only based on the values of
-      these columns.
-
-      Defaults to False.
-
-    deduplication_mode: 'drop' or 'upsert'
-      When `deduplicate` is enabled, decides how deduplication is performed. 'drop' means
-      any newly written duplicates are dropped, where 'upsert' means that the previously
-      written data is updated to reflect the new data.
-
-      Defaults to 'drop'.
-
-    infer_types: optional bool
-      If true, will attemp to convert types from Python to QuasarDB natives types if
-      the provided dataframe has incompatible types. For example, a dataframe with integers
-      will automatically convert these to doubles if the QuasarDB table expects it.
-
-      Defaults to True. For production use cases where you want to avoid implicit conversions,
-      we recommend setting this to False.
-
-    push_mode: optional quasardb.WriterPushMode
-      The mode used for inserting data. Can be either a string or a `WriterPushMode` enumeration item.
-      Available options:
-      * `Truncate`: Truncate (also referred to as upsert) the data in-place. Will detect time range
-        to truncate from the time range inside the dataframe.
-      * `Async`: Uses asynchronous insertion API where commits are buffered server-side and
-        acknowledged before they are written to disk. If you insert to the same table from
-        multiple processes, setting this to True may improve performance.
-      * `Fast`: Whether to use 'fast push'. If you incrementally add small batches of data to table,
-        you may see better performance if you set this to True.
-      * `Transactional`: Ensures full transactional consistency.
-
-      Defaults to `Transactional`.
-
-    truncate: optional bool
-      **DEPRECATED** - Use `push_mode=WriterPushMode.Truncate` instead.
-      Truncate (also referred to as upsert) the data in-place. Will detect time range to truncate
-      from the time range inside the dataframe.
-
-      Defaults to False.
-
-    truncate_range: optional tuple
-      Time range to truncate from the time range inside the dataframe.
-
-    _async: optional bool
-      **DEPRECATED** - Use `push_mode=WriterPushMode.Async` instead.
-      If true, uses asynchronous insertion API where commits are buffered server-side and
-      acknowledged before they are written to disk. If you insert to the same table from
-      multiple processes, setting this to True may improve performance.
-
-      Defaults to False.
-
-    fast: optional bool
-      **DEPRECATED** - Use `push_mode=WriterPushMode.Fast` instead.
-      Whether to use 'fast push'. If you incrementally add small batches of data to table,
-      you may see better performance if you set this to True.
-
-      Defaults to False.
-
-    write_through: optional bool
-      If True, data is not cached after write.
-      By default is False, in which case caching is left at the discretion of the server.
-
-    writer: optional quasardb.Writer
-      Allows you to explicitly provide a Writer to use, which is expected to be
-      initialized with the `table`.
-
-      Reuse of the Writer allows for some performance improvements.
-
-    retries: optional int or quasardb.RetryOptions
-      Number of times to retry in case of a push failure. This is useful in case of async
-      pipeline failures, or when doing transactional inserts that may occasionally cause
-      transaction conflicts.
-
-      Retries with exponential backoff, starts at 3 seconds, and doubles every retry attempt.
-
-      Alternatively, a quasardb.RetryOptions object can be passed to more carefully fine-tune
-      retry behavior.
-    """
-
+    push_mode,
+    deduplicate,
+    deduplication_mode,
+    native,
+    kwargs,
+    _async=False,
+    fast=False,
+    truncate=False,
+    truncate_range=None,
+):
+    """Normalize single-table input and reconcile legacy flags with the push mode."""
     if table:
         logger.debug("table explicitly provided, assuming single-table write")
         data = [(table, data)]
-        table = None
 
     _type_check(push_mode, "push_mode", target_type=quasardb.WriterPushMode)
-    deprecation_stacklevel = kwargs.pop("deprecation_stacklevel", 1) + 1
+    # Skip this helper and the public NumPy entry point when reporting warnings.
+    deprecation_stacklevel = kwargs.pop("deprecation_stacklevel", 1) + 2
 
     if isinstance(truncate, tuple):
-        # Especial case, truncate might be a tuple indicating the range.
+        # The legacy tuple supplies both the truncate mode and its range.
         _kwarg_deprecation_warning(
             "truncate",
             truncate,
@@ -953,100 +881,405 @@ def write_arrays(
     if not push_mode:
         push_mode = quasardb.WriterPushMode.Transactional
 
-    # Create batch column info from dataframe
+    # Preserve writer-specific options such as mock_failures for native retry tests.
+    kwargs.update(
+        push_mode=push_mode,
+        deduplicate=deduplicate,
+        deduplication_mode=deduplication_mode,
+    )
+    if truncate_range or (not native and truncate_range is not None):
+        kwargs["range"] = truncate_range
+    return data, kwargs
+
+
+def _stage_arrays(
+    batch, table, columns, data, *, index, dtype, infer_types, write_dtypes, options
+):
+    """Validate one table against its destination schema and stage its aligned arrays."""
+    cinfos = [(column.name, column.type) for column in columns]
+    dtype = _coerce_dtype(dtype, cinfos)
+    if index is None and isinstance(data, dict) and "$timestamp" in data:
+        # Keep the caller's dictionary reusable. With an explicit index,
+        # $timestamp is ignored like any other non-data column.
+        data = data.copy()
+        index = data.pop("$timestamp")
+        if ma.isMA(index):
+            index = index.data
+    if index is None:
+        raise RuntimeError("Invalid index: no index provided.")
+
+    arrays = _ensure_list(data, cinfos, write_dtypes, len(index))
+    if len(arrays) != len(cinfos):
+        raise InvalidDataCardinalityError(arrays, cinfos)
+    arrays = _prepare_write_arrays(dtype, cinfos, arrays, write_dtypes, infer_types)
+    # Validate in Python while we still have the column names for dtype errors.
+    _validate_dtypes(arrays, cinfos, write_dtypes)
+    options["deduplicate"] = _coerce_deduplicate(
+        options["deduplicate"], options["deduplication_mode"], cinfos
+    )
+    batch.append(table, index, arrays)
+    return len(index)
+
+
+def write_arrays(
+    data: Any,
+    cluster: ClusterConnection,
+    table: Optional[WriteTableLike] = None,
+    *,
+    dtype: Optional[
+        Union[DType, Dict[str, Optional[DType]], List[Optional[DType]]]
+    ] = None,
+    index: Optional[NDArrayTime] = None,
+    # TODO: Set the default push_mode after removing _async, fast and truncate
+    push_mode: Optional[quasardb.WriterPushMode] = None,
+    _async: bool = False,
+    fast: bool = False,
+    truncate: Union[bool, Tuple[Any, ...]] = False,
+    truncate_range: Optional[Tuple[Any, ...]] = None,
+    deduplicate: Union[bool, str, List[str]] = False,
+    deduplication_mode: str = "drop",
+    infer_types: bool = True,
+    writer: Optional[WriteWriter] = None,
+    write_through: bool = True,
+    retries: Union[int, quasardb.RetryOptions] = 3,
+    # We accept additional kwargs that will be passed through the writer.push() methods
+    **kwargs: Any,
+) -> List[WriteTable]:
+    """
+    Write multiple aligned numpy arrays to a table.
+
+    A REST write can span multiple requests. If a later request fails, earlier
+    rows may already be stored.
+
+    Parameters:
+    -----------
+
+    data: Iterable of np.array, or dict-like of str:np.array
+      Numpy arrays to write into the database. Can either be a list of numpy arrays,
+      in which case they are expected to be in the same order as table.list_columns(),
+      and an array is provided for each of the columns. Pass an explicit index for this form.
+
+      Alternatively, a dict of key/values may be provided, where the key is expected
+      to be a table column label, and the value is expected to be a np.array. Without an explicit
+      index, include '$timestamp' in the dictionary.
+
+      In all cases, all numpy arrays are expected to be of exactly the same length as the
+      index.
+
+    cluster: quasardb.Cluster or quasardb.RestCluster
+      Active connection to the QuasarDB cluster
+
+    table: quasardb.Table, RestTable, AsyncRestTable or str
+      Either a string or a reference to a QuasarDB Timeseries table object.
+      For example, 'my_table' or cluster.table('my_table') are both valid values.
+
+
+    index: optional np.array with dtype datetime64[ns]
+      An explicit index takes precedence over the dictionary's '$timestamp'.
+      Missing both raises RuntimeError.
+
+    dtype: optional dtype, list of dtype, or dict of dtype
+      Optional data type to force. If a single dtype, will force that dtype to all
+      columns. If list-like, will map dtypes to dataframe columns by their offset.
+      If dict-like, will map dtypes to dataframe columns by their label.
+
+      If a dtype for a column is provided in this argument, and infer_types is also
+      True, this argument takes precedence.
+
+    deduplicate: bool or list[str]
+      Enables server-side deduplication of data when it is written into the table.
+      When True, automatically deduplicates rows when all values of a row are identical.
+      When a list of strings is provided, deduplicates only based on the values of
+      these columns.
+
+      Defaults to False.
+
+    deduplication_mode: 'drop' or 'upsert'
+      When `deduplicate` is enabled, decides how deduplication is performed. 'drop' means
+      any newly written duplicates are dropped, where 'upsert' means that the previously
+      written data is updated to reflect the new data.
+
+      Defaults to 'drop'.
+
+    infer_types: optional bool
+      Convert input columns to the destination types, such as integers to doubles.
+      REST inference keeps NumPy Unicode arrays for strings and symbols and byte
+      string arrays for blobs. It uses object arrays for variable-length values
+      to avoid padding and preserve trailing NUL bytes in Python bytes objects.
+
+      Defaults to True. For production use cases where you want to avoid implicit conversions,
+      we recommend setting this to False.
+
+    push_mode: optional quasardb.WriterPushMode
+      The mode used for inserting data. Must be a `WriterPushMode` enumeration item.
+      Available options:
+      * `Truncate`: Truncate (also referred to as upsert) the data in-place. Will detect time range
+        to truncate from the time range inside the dataframe. Available on native connections only.
+      * `Async`: Uses asynchronous insertion API where commits are buffered server-side and
+        acknowledged before they are written to disk. If you insert to the same table from
+        multiple processes, setting this to True may improve performance.
+      * `Fast`: Whether to use 'fast push'. If you incrementally add small batches of data to table,
+        you may see better performance if you set this to True.
+      * `Transactional`: Ensures full transactional consistency.
+
+      Defaults to `Transactional`.
+
+    truncate: optional bool
+      **DEPRECATED** - Use `push_mode=WriterPushMode.Truncate` instead.
+      Truncate (also referred to as upsert) the data in-place. Will detect time range to truncate
+      from the time range inside the dataframe. Available on native connections only.
+
+      Defaults to False.
+
+    truncate_range: optional tuple
+      Time range to truncate from the time range inside the dataframe. Available on native connections only.
+
+    _async: optional bool
+      **DEPRECATED** - Use `push_mode=WriterPushMode.Async` instead.
+      If true, uses asynchronous insertion API where commits are buffered server-side and
+      acknowledged before they are written to disk. If you insert to the same table from
+      multiple processes, setting this to True may improve performance.
+
+      Defaults to False.
+
+    fast: optional bool
+      **DEPRECATED** - Use `push_mode=WriterPushMode.Fast` instead.
+      Whether to use 'fast push'. If you incrementally add small batches of data to table,
+      you may see better performance if you set this to True.
+
+      Defaults to False.
+
+    write_through: optional bool
+      On native connections, True (the default) bypasses caching after the
+      write and False leaves caching to the server. REST accepts True without
+      sending a cache setting and raises InvalidArgumentError for False.
+
+    writer: optional quasardb.Writer or RestWriter
+      Supply a writer obtained from `cluster.writer()` on the same connection.
+
+      Reuse of the Writer allows for some performance improvements.
+
+    retries: optional int or quasardb.RetryOptions
+      Number of times the native writer retries when the async pipeline is full
+      or the server asks it to try again, for example after a transaction conflict.
+
+      Retries with exponential backoff, starts at 3 seconds, and doubles every retry attempt.
+
+      Alternatively, a quasardb.RetryOptions object can be passed to more carefully fine-tune
+      retry behavior.
+
+      REST accepts only the default.
+    """
+
+    # Stage all tables before submitting rows to the native or REST writer.
+    #
+    # 1. Check the writer and normalize options, including legacy push mode flags.
+    # 2. Choose a batch container that accepts the normalized arrays.
+    # 3. Resolve each table before preparing its columns in schema order.
+    # 4. Submit the prepared batch through the writer for this connection.
+
+    # 1. Validate the connection and options.
+    connection = _validate_write_connection(cluster, writer, asynchronous=False)
+    native_writer = isinstance(connection, Cluster)
+    pairs, options = _write_options(
+        data,
+        table,
+        push_mode=push_mode,
+        _async=_async,
+        fast=fast,
+        truncate=truncate,
+        truncate_range=truncate_range,
+        deduplicate=deduplicate,
+        deduplication_mode=deduplication_mode,
+        native=native_writer,
+        kwargs=kwargs,
+    )
+
+    # 2. Choose a batch container.
     if writer is None:
         writer = cluster.writer()
 
-    ret: List[Table] = []
+    write_dtypes = _ctype_to_dtype if native_writer else _rest_dtypes
+    if native_writer:
+        batch = quasardb.WriterData()
+    else:
+        from quasardb.rest import RestWriterData
+
+        batch = RestWriterData()
+
+    # 3. Prepare the columns in schema order.
+    destinations = []
     n_rows = 0
-    push_data = quasardb.WriterData()
+    for target, values in pairs:
+        destination = table_cache.resolve(target, cluster)
+        columns = destination.list_columns()
+        n_rows += _stage_arrays(
+            batch,
+            destination,
+            columns,
+            values,
+            index=index,
+            dtype=dtype,
+            infer_types=infer_types,
+            write_dtypes=write_dtypes,
+            options=options,
+        )
+        destinations.append(destination)
 
-    for table_, data_ in data:
-        # Acquire reference to table_ if string is provided
-        if isinstance(table_, str):
-            table_ = table_cache.lookup(table_, cluster)
+    # 4. Submit the prepared batch.
+    options["write_through"] = write_through
+    options["retries"] = _coerce_retries(retries) if native_writer else retries
+    logger.debug("pushing %d rows", n_rows)
+    start = time.time()
+    writer.push(batch, **options)
+    logger.debug("pushed %d rows in %s seconds", n_rows, (time.time() - start))
+    return destinations
 
-        cinfos = [(x.name, x.type) for x in table_.list_columns()]
-        dtype_ = _coerce_dtype(dtype, cinfos)
 
-        assert type(dtype_) is list
-        assert len(dtype_) is len(cinfos)
+async def write_arrays_async(
+    data: Any,
+    cluster: quasardb.AsyncRestCluster,
+    table: Optional[WriteTableLike] = None,
+    *,
+    dtype: Optional[
+        Union[DType, Dict[str, Optional[DType]], List[Optional[DType]]]
+    ] = None,
+    index: Optional[NDArrayTime] = None,
+    push_mode: quasardb.WriterPushMode = quasardb.WriterPushMode.Transactional,
+    deduplicate: Union[bool, str, List[str]] = False,
+    deduplication_mode: str = "drop",
+    infer_types: bool = True,
+    writer: Optional[AsyncRestWriter] = None,
+) -> List[AsyncRestTable]:
+    """
+    Write multiple aligned numpy arrays to a table.
 
-        if index is None and isinstance(data_, dict) and "$timestamp" in data_:
-            # Create shallow copy of `data_` so that we don't modify the reference, i.e.
-            # delete keys.
-            #
-            # This ensures that the user can call the same function multiple times without
-            # side-effects.
-            data_ = data_.copy()
-            index_ = data_.pop("$timestamp")
+    A REST write can span multiple requests. If a later request fails, earlier
+    rows may already be stored.
 
-            if ma.isMA(index_):
-                # Index might be a masked array
-                index_ = index_.data
+    Parameters:
+    -----------
 
-            assert "$timestamp" not in data_
-        elif index is not None:
-            index_ = index
-        else:
-            raise RuntimeError("Invalid index: no index provided.")
+    data: Iterable of np.array, or dict-like of str:np.array
+      Numpy arrays to write into the database. Can either be a list of numpy arrays,
+      in which case they are expected to be in the same order as the result of table.list_columns_async(),
+      and an array is provided for each of the columns. Pass an explicit index for this form.
 
-        assert index_ is not None
+      Alternatively, a dict of key/values may be provided, where the key is expected
+      to be a table column label, and the value is expected to be a np.array. Without an explicit
+      index, include '$timestamp' in the dictionary.
 
-        if infer_types is True:
-            dtype_ = _add_desired_dtypes(dtype_, cinfos)
+      In all cases, all numpy arrays are expected to be of exactly the same length as the
+      index.
 
-        data_ = _ensure_list(data_, cinfos)
+    cluster: quasardb.AsyncRestCluster
+      Active connection to the QuasarDB cluster
 
-        if len(data_) != len(cinfos):
-            raise InvalidDataCardinalityError(data_, cinfos)
+    table: quasardb.Table, RestTable, AsyncRestTable or str
+      Either a string or a reference to a QuasarDB Timeseries table object.
+      For example, 'my_table' or cluster.table('my_table') are both valid values.
 
-        data_ = ensure_ma(data_, dtype=dtype_)
-        assert isinstance(data_, list)
-        data_ = _coerce_data(data_, dtype_)
+      Foreign handles identify tables by name on the writing connection.
+      With table=None, pass ordered (table, data) pairs.
 
-        # Just some additional friendly information about incorrect dtypes, we'd
-        # prefer to have this information thrown from Python instead of native
-        # code as it generally makes for somewhat better error context.
-        _validate_dtypes(data_, cinfos)
+    index: optional np.array with dtype datetime64[ns]
+      An explicit index takes precedence over the dictionary's '$timestamp'.
+      Missing both raises RuntimeError.
 
-        deduplicate = _coerce_deduplicate(deduplicate, deduplication_mode, cinfos)
+    dtype: optional dtype, list of dtype, or dict of dtype
+      Optional data type to force. If a single dtype, will force that dtype to all
+      columns. If list-like, will map dtypes to dataframe columns by their offset.
+      If dict-like, will map dtypes to dataframe columns by their label.
 
-        # Sanity check
-        assert len(data_) == len(cinfos)
+      If a dtype for a column is provided in this argument, and infer_types is also
+      True, this argument takes precedence.
 
-        for i in range(len(data_)):
-            assert len(data_[i]) == len(index_)
+    deduplicate: bool or list[str]
+      Enables server-side deduplication of data when it is written into the table.
+      When True, automatically deduplicates rows when all values of a row are identical.
+      When a list of strings is provided, deduplicates only based on the values of
+      these columns.
 
-        push_data.append(table_, index_, data_)
+      Defaults to False.
 
-        n_rows += len(index_)
-        ret.append(table_)
+    deduplication_mode: 'drop' or 'upsert'
+      When `deduplicate` is enabled, decides how deduplication is performed. 'drop' means
+      any newly written duplicates are dropped, where 'upsert' means that the previously
+      written data is updated to reflect the new data.
 
-    retries = _coerce_retries(retries)
+      Defaults to 'drop'.
 
-    # By default, we push all additional kwargs to the writer.push() function. This allows transparent propagation
-    # arguments.
-    #
-    # The initial use case was that so we can add additional parameters for test mocks, e.g. `mock_failures` so that
-    # we can validate the retry functionality.
-    push_kwargs = kwargs
-    push_kwargs["deduplicate"] = deduplicate
-    push_kwargs["deduplication_mode"] = deduplication_mode
-    push_kwargs["write_through"] = write_through
-    push_kwargs["retries"] = retries
-    push_kwargs["push_mode"] = push_mode
-    if truncate_range:
-        push_kwargs["range"] = truncate_range
+    infer_types: optional bool
+      Convert input columns to the destination types, such as integers to doubles.
+      REST inference keeps NumPy Unicode arrays for strings and symbols and byte
+      string arrays for blobs. It uses object arrays for variable-length values
+      to avoid padding and preserve trailing NUL bytes in Python bytes objects.
+
+      Defaults to True. For production use cases where you want to avoid implicit conversions,
+      we recommend setting this to False.
+
+    push_mode: optional quasardb.WriterPushMode
+      The mode used for inserting data. Must be a `WriterPushMode` enumeration item.
+      Available options:
+      * `Async`: Uses asynchronous insertion API where commits are buffered server-side and
+        acknowledged before they are written to disk. If you insert to the same table from
+        multiple processes, setting this to True may improve performance.
+      * `Fast`: Whether to use 'fast push'. If you incrementally add small batches of data to table,
+        you may see better performance if you set this to True.
+      * `Transactional`: REST applies the transaction to each request separately.
+
+      Defaults to `Transactional`. Awaiting the coroutine does not select
+      `WriterPushMode.Async`.
+
+    writer: optional AsyncRestWriter
+      Supply a writer obtained from `cluster.writer()` on the same connection.
+
+    Returns:
+    --------
+    A list of AsyncRestTable handles in input order, even for one table.
+    """
+    _validate_write_connection(cluster, writer, asynchronous=True)
+    pairs, options = _write_options(
+        data,
+        table,
+        push_mode=push_mode,
+        deduplicate=deduplicate,
+        deduplication_mode=deduplication_mode,
+        native=False,
+        kwargs={},
+    )
+    if writer is None:
+        writer = cluster.writer()
+
+    from quasardb.rest import RestWriterData
+
+    batch = RestWriterData()
+    write_dtypes = _rest_dtypes
+
+    # Validate in input order so a bad table stops further lookups before any rows leave.
+    destinations = []
+    n_rows = 0
+    for target, values in pairs:
+        destination = table_cache.resolve(target, cluster)
+        columns = await destination.list_columns_async()
+        n_rows += _stage_arrays(
+            batch,
+            destination,
+            columns,
+            values,
+            index=index,
+            dtype=dtype,
+            infer_types=infer_types,
+            write_dtypes=write_dtypes,
+            options=options,
+        )
+        destinations.append(destination)
 
     logger.debug("pushing %d rows", n_rows)
     start = time.time()
-
-    writer.push(push_data, **push_kwargs)
-
+    await writer.push_async(batch, **options)
     logger.debug("pushed %d rows in %s seconds", n_rows, (time.time() - start))
-
-    return ret
+    return destinations
 
 
 def _xform_query_results(

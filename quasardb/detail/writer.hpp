@@ -289,8 +289,10 @@ public:
 
         for (py::handle const & data : column_data)
         {
-            qdb::masked_array data_ = data.cast<qdb::masked_array>();
-            if (data_.size() != static_cast<std::size_t>(index_.size()))
+            // NumPy can represent an empty column's mask as a scalar. Converting
+            // it to qdb::masked_array would assert before we can report the
+            // length mismatch. Read the array size directly and let push convert it.
+            if (data.cast<py::array>().size() != index_.size())
             {
                 throw qdb::invalid_argument_exception{
                     "every data array should be exactly the same length as the index array"};

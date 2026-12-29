@@ -60,10 +60,12 @@ def test_benchmark_dataframe_read(qdbd_connection, table, benchmark):
 
 
 @pytest.mark.skip(reason="Skip unless you're benching the pinned writer")
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 def test_benchmark_dataframe_write(qdbd_connection, table, benchmark):
-    # Ensures that we can do a full-circle write and read of a dataframe
     df = pandaslib.gen_df(np.datetime64("2017-01-01"), row_count)
-    benchmark(qdbpd.write_dataframe, df, qdbd_connection, table)
+    benchmark(qdbpd.write_dataframe, df, qdbd_connection, table.get_name())
 
 
 @pytest.mark.skip(reason="Skip unless you're benching the pinned writer")

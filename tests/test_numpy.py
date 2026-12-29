@@ -39,24 +39,6 @@ def _read_single_column(conn, table, column, *, ranges=None):
     return idx, xs[column]
 
 
-def _write_single_column(
-    conn, table, column, data, index, *, dtype=None, infer_types=True, **kwargs
-):
-    payload = {column: data}
-    if dtype is not None:
-        dtype = {column: dtype}
-
-    return qdbnp.write_arrays(
-        payload,
-        conn,
-        table,
-        index=index,
-        dtype=dtype,
-        infer_types=infer_types,
-        **kwargs,
-    )
-
-
 ######
 #
 # Array tests
@@ -65,7 +47,14 @@ def _write_single_column(
 
 
 @conftest.override_cdtypes("native")
-def test_array_read_write_native_dtypes(array_with_index_and_table, qdbd_connection):
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"),
+    security=("insecure",),
+    client_modes=("sync", "async"),
+)
+def test_array_read_write_native_dtypes(
+    array_with_index_and_table, adapter_write, qdbd_connection, native_connection
+):
     """
     * qdbnp.write_arrays()
     * => no conversion
@@ -73,24 +62,28 @@ def test_array_read_write_native_dtypes(array_with_index_and_table, qdbd_connect
     (ctype, dtype, data, index, table) = array_with_index_and_table
 
     col = table.column_id_by_index(0)
-    _write_single_column(
-        qdbd_connection,
-        table,
-        col,
-        data,
-        index,
-        dtype=dtype,
+    adapter_write(
+        qdbnp,
+        {col: data},
+        qdbd_connection.table(table.get_name()),
+        index=index,
+        dtype={col: dtype},
         infer_types=False,
     )
 
-    res = _read_single_column(qdbd_connection, table, col)
+    res = _read_single_column(native_connection, table, col)
 
     assert_indexed_arrays_equal((index, data), res)
 
 
 @conftest.override_cdtypes("inferrable")
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"),
+    security=("insecure",),
+    client_modes=("sync", "async"),
+)
 def test_array_read_write_inferrable_dtypes(
-    array_with_index_and_table, qdbd_connection
+    array_with_index_and_table, adapter_write, native_connection
 ):
     """
     * qdbnp.write_arrays()
@@ -99,9 +92,9 @@ def test_array_read_write_inferrable_dtypes(
     (ctype, dtype, data, index, table) = array_with_index_and_table
 
     col = table.column_id_by_index(0)
-    _write_single_column(qdbd_connection, table, col, data, index, infer_types=True)
+    adapter_write(qdbnp, {col: data}, table.get_name(), index=index, infer_types=True)
 
-    res = _read_single_column(qdbd_connection, table, col)
+    res = _read_single_column(native_connection, table, col)
     assert_indexed_arrays_equal((index, data), res)
 
 
@@ -200,8 +193,13 @@ def test_provide_index_as_dict(array_with_index_and_table, qdbd_connection):
 
 
 @conftest.override_cdtypes("native")
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"),
+    security=("insecure",),
+    client_modes=("sync", "async"),
+)
 def test_provide_index_as_dict_has_no_side_effects_sc16279(
-    array_with_index_and_table, qdbd_connection
+    array_with_index_and_table, adapter_write, native_connection
 ):
     """
     In earlier versions of the API, we `pop`'ed the $timestamp from the provided dict without making a
@@ -216,16 +214,19 @@ def test_provide_index_as_dict_has_no_side_effects_sc16279(
     col = table.column_id_by_index(0)
 
     dict_ = {"$timestamp": index, col: data}
-    qdbnp.write_arrays(
-        dict_,
-        qdbd_connection,
-        table,
-        dtype=dtype,
-        infer_types=False,
-        truncate=True,
-    )
+    adapter_write(qdbnp, dict_, table, dtype=dtype, infer_types=False)
+    assert dict_["$timestamp"] is index
 
-    assert "$timestamp" in dict_
+    # Reuse the input with a conflicting timestamp. The explicit index must
+    # target the original rows for deduplication to drop every duplicate.
+    shifted = index + np.timedelta64(1, "ns")
+    dict_["$timestamp"] = shifted
+    adapter_write(qdbnp, dict_, table, index=index, deduplicate="$timestamp")
+    assert dict_["$timestamp"] is shifted
+    assert dict_[col] is data
+    assert_indexed_arrays_equal(
+        (index, data), _read_single_column(native_connection, table, col)
+    )
 
 
 ######
@@ -243,9 +244,46 @@ def test_provide_index_as_dict_has_no_side_effects_sc16279(
 ######
 
 
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"),
+    security=("insecure",),
+    client_modes=("sync", "async"),
+)
+def test_write_requires_index(adapter_write, table):
+    with pytest.raises(RuntimeError, match="Invalid index: no index provided."):
+        adapter_write(qdbnp, {"the_int64": np.array([42])}, table)
+
+
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"),
+    security=("insecure",),
+    client_modes=("sync", "async"),
+)
+@pytest.mark.parametrize(
+    "options,error",
+    [
+        ({"deduplication_mode": "unknown"}, RuntimeError),
+        ({"deduplicate": ["missing"]}, RuntimeError),
+        ({"deduplicate": 1}, TypeError),
+    ],
+    ids=["unknown-mode", "missing-column", "invalid-type"],
+)
+def test_invalid_deduplication_options(
+    adapter_write, qdbd_connection, table_name, options, error
+):
+    table = qdbd_connection.table(table_name)
+    table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "n")])
+    index = np.array(["2026-01-01"], dtype="datetime64[ns]")
+    with pytest.raises(error):
+        adapter_write(qdbnp, [np.array([1])], table, index=index, **options)
+
+
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 @conftest.override_sparsify("none")
 def test_arrays_deduplicate(
-    arrays_with_index_and_table, deduplication_mode, qdbd_connection
+    arrays_with_index_and_table, deduplication_mode, qdbd_connection, native_connection
 ):
     """
     * qdbnp.write_arrays()
@@ -277,7 +315,7 @@ def test_arrays_deduplicate(
     # data from step 2 and 4 should be identical, as the write in step 3 should
     # drop all duplicates
 
-    def _do_write_read(xs):
+    def _do_write_read(xs, deduplicate="$timestamp"):
         """
         Utility function that makes it easier to insert data for this test, as they will all use
         the same column/table/index/etc.
@@ -285,14 +323,14 @@ def test_arrays_deduplicate(
         qdbnp.write_arrays(
             [xs],
             qdbd_connection,
-            table,
-            deduplicate="$timestamp",
+            qdbd_connection.table(table.get_name()),
+            deduplicate=deduplicate,
             deduplication_mode=deduplication_mode,
             index=index,
             dtype=dtype,
             infer_types=False,
         )
-        return _read_single_column(qdbd_connection, table, col)
+        return _read_single_column(native_connection, table, col)
 
     res1 = _do_write_read(data1)
     assert_indexed_arrays_equal((index, data1), res1)
@@ -310,6 +348,14 @@ def test_arrays_deduplicate(
         # If we drop when deduplicating, and only deduplicate on $timestamp, then we expect
         # all new data to be dropped, because the entire index (i.e. all $timestamp) conflicts.
         assert_indexed_arrays_equal((index, data1), res3)
+
+        # Full-row deduplication keeps both values when only the timestamps match.
+        full_index, full_values = _do_write_read(data2, deduplicate=True)
+        changed = np.asarray(data1 != data2)
+        np.testing.assert_array_equal(full_index, np.repeat(index, 1 + changed))
+        np.testing.assert_array_equal(
+            np.sort(full_values), np.sort(np.concatenate([data1, data2[changed]]))
+        )
 
     else:
         assert deduplication_mode == "upsert"
@@ -612,12 +658,12 @@ def _prepare_query_test(array_with_index_and_table, qdbd_connection):
     return (data, index, col, q)
 
 
-@conftest.override_cluster_endpoints()
-def test_query_valid_results(
-    array_with_index_and_table, qdbd_connection, native_connection
-):
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
+def test_query_valid_results(array_with_index_and_table, qdbd_connection):
     (data, index, col, q) = _prepare_query_test(
-        array_with_index_and_table, native_connection
+        array_with_index_and_table, qdbd_connection
     )
 
     (idx, res) = qdbnp.query(qdbd_connection, q, index="$timestamp")
@@ -625,17 +671,17 @@ def test_query_valid_results(
 
 
 @conftest.override_cluster_endpoints(
-    transports=("rest-http",), security=("insecure",), query_modes=("async",)
+    transports=("rest-http",), security=("insecure",), client_modes=("async",)
 )
 @conftest.override_cdtypes(np.dtype("float64"))
 @conftest.override_sparsify("partial")
 @conftest.override_row_count(65_537)
 def test_async_rest_adapters_preserve_index_and_nulls_across_batches(
-    array_with_index_and_table, native_connection, adapter_query
+    array_with_index_and_table, qdbd_connection, adapter_query
 ):
     """The extra row forces query_async to concatenate two or more batches."""
     data, timestamps, column, query = _prepare_query_test(
-        array_with_index_and_table, native_connection
+        array_with_index_and_table, qdbd_connection
     )
     rows = np.arange(len(data))
     index, columns = adapter_query(qdbnp, query, dict=True)
@@ -649,24 +695,24 @@ def test_async_rest_adapters_preserve_index_and_nulls_across_batches(
     )
 
 
-@conftest.override_cluster_endpoints()
-def test_query_unknown_index(
-    array_with_index_and_table, qdbd_connection, native_connection
-):
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
+def test_query_unknown_index(array_with_index_and_table, qdbd_connection):
     (data, index, col, q) = _prepare_query_test(
-        array_with_index_and_table, native_connection
+        array_with_index_and_table, qdbd_connection
     )
 
     with pytest.raises(KeyError):
         qdbnp.query(qdbd_connection, q, index="fooasbsdaog")
 
 
-@conftest.override_cluster_endpoints()
-def test_query_iota_index(
-    array_with_index_and_table, qdbd_connection, native_connection
-):
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
+def test_query_iota_index(array_with_index_and_table, qdbd_connection):
     (data, index, col, q) = _prepare_query_test(
-        array_with_index_and_table, native_connection
+        array_with_index_and_table, qdbd_connection
     )
 
     # Simple test which just ensures when no explicit index is provided,
@@ -678,13 +724,13 @@ def test_query_iota_index(
     assert np.all(idx_ == 1)
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
 @conftest.override_sparsify("partial")
-def test_query_masked_index(
-    array_with_index_and_table, qdbd_connection, native_connection
-):
+def test_query_masked_index(array_with_index_and_table, qdbd_connection):
     (data, index, col, q) = _prepare_query_test(
-        array_with_index_and_table, native_connection
+        array_with_index_and_table, qdbd_connection
     )
 
     with pytest.raises(ValueError):
@@ -721,11 +767,11 @@ def test_query_insert(array_with_index_and_table, qdbd_connection):
     assert len(res) == len(idx)
 
 
-@conftest.override_cluster_endpoints()
-def test_regression_sc10919_sc10933(
-    qdbd_connection, native_connection, table_name, start_date, row_count
-):
-    t = native_connection.table(table_name)
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"), security=("insecure",)
+)
+def test_regression_sc10919_sc10933(qdbd_connection, table_name, start_date, row_count):
+    t = qdbd_connection.table(table_name)
 
     # Specific regresion test used in Python user guide / API documentation
     cols = [
@@ -749,7 +795,7 @@ def test_regression_sc10919_sc10933(
         "volume": np.random.randint(10000, 20000, row_count),
     }
 
-    qdbnp.write_arrays(data, native_connection, t, index=idx, infer_types=False)
+    qdbnp.write_arrays(data, qdbd_connection, t, index=idx, infer_types=False)
 
     # Retrieve just a single column, so that we know for sure we didn't
     # accidentally insert all null values.
