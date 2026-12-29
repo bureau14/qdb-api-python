@@ -144,8 +144,8 @@ class InvalidDataCardinalityError(ValueError):
         )
 
 
-# Based on QuasarDB column types, which dtype do we accept?
-# The first dtype is the default for inference.
+# Native inference defaults to the first dtype for each column type.
+# The C++ writer can convert the remaining dtypes directly.
 _ctype_to_dtype: Dict[quasardb.ColumnType, List[DType]] = {
     quasardb.ColumnType.String: [np.dtype("U")],
     quasardb.ColumnType.Symbol: [np.dtype("U")],
@@ -173,19 +173,35 @@ def _best_dtype_for_ctype(
 ) -> DType:
     """Choose the NumPy dtype for a column when the caller omits it.
 
-    The native writer reads fixed-width blobs faster. REST uses object
-    arrays to avoid padding text and blobs. It keeps existing fixed-width
-    arrays to estimate size from nbytes without scanning each value.
+    The native writer reads fixed-width blobs faster. REST prefers object
+    arrays for variable-length text and blobs to avoid padding.
     """
     accepted = write_dtypes[ctype]
-    if (
-        isinstance(values, np.ndarray)
-        and values.dtype.kind in "SU"
-        and _dtype_found(values.dtype, accepted)
-    ):
-        return values.dtype
+    default = accepted[0]
+    if default.kind != "O" or values is None:
+        return default
 
-    return accepted[0]
+    if isinstance(values, np.ndarray):
+        if values.dtype.kind in "SU":
+            # Keep compatible fixed-width arrays so the size estimate can use nbytes.
+            if _dtype_found(values.dtype, accepted):
+                return values.dtype
+            return default
+        if values.dtype.kind != "O":
+            # Boxing numeric arrays leaves them numeric. Use NumPy's native
+            # text conversion for string, symbol and blob destinations.
+            return _ctype_to_dtype[ctype][0]
+
+    # Object arrays and lists can contain numbers too. Ignore masked entries
+    # so their hidden values cannot force fixed-width padding on the column.
+    mask = ma.getmask(values)
+    items = ma.getdata(values) if ma.isMA(values) else values
+    for i, value in enumerate(items):
+        if isinstance(value, (int, float, complex, np.number)) and (
+            mask is ma.nomask or not mask[i]
+        ):
+            return _ctype_to_dtype[ctype][0]
+    return default
 
 
 def _coerce_dtype(
