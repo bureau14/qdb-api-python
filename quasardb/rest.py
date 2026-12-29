@@ -974,7 +974,12 @@ class RestWriterData:
 
     def __init__(self) -> None:
         self.batches: List[
-            Tuple[Union[RestTable, AsyncRestTable], NDArrayTime, List[MaskedArrayAny]]
+            Tuple[
+                Union[RestTable, AsyncRestTable],
+                NDArrayTime,
+                List[MaskedArrayAny],
+                Optional[_TableMetadata],
+            ]
         ] = []
 
     def empty(self) -> bool:
@@ -992,6 +997,10 @@ class RestWriterData:
         The index must use datetime64 seconds, milliseconds, microseconds or
         nanoseconds. The server must support the supplied Arrow timestamp unit.
         Raise InvalidArgumentError if any column length differs from the index.
+
+        A writer on the same connection uses the column order cached at append
+        time. If the schema is uncached or the writer uses another connection,
+        the writer resolves the destination schema at submission.
         """
         # Arrow timestamps carry their unit. Bare integers have no such unit,
         # and a stepped NumPy unit such as 2s has no Arrow equivalent.
@@ -1006,7 +1015,10 @@ class RestWriterData:
                 raise InvalidArgumentError(
                     "every data array should be exactly the same length as the index array"
                 )
-        self.batches.append((table, index, arrays))
+        # Refresh replaces the metadata object. Keep the one that describes
+        # these positional arrays so a later refresh cannot relabel them.
+        metadata = table._metadata if isinstance(table, _RestTable) else None
+        self.batches.append((table, index, arrays, metadata))
 
 
 class _RestWriter:
@@ -1048,14 +1060,20 @@ class _RestWriter:
     def _batches(
         data: RestWriterData,
     ) -> Iterator[
-        Tuple[Union[RestTable, AsyncRestTable], NDArrayTime, List[MaskedArrayAny]]
+        Tuple[
+            Union[RestTable, AsyncRestTable],
+            NDArrayTime,
+            List[MaskedArrayAny],
+            Optional[_TableMetadata],
+        ]
     ]:
         """Reject empty submissions and skip batches with no rows."""
         if data.empty():
             raise InvalidArgumentError("No data written to batch writer.")
-        for table, index, columns in data.batches:
+        for batch in data.batches:
+            _, index, _, _ = batch
             if len(index):
-                yield table, index, columns
+                yield batch
 
     @staticmethod
     def _row_requests(
@@ -1138,11 +1156,16 @@ class RestWriter(_RestWriter):
         deduplication = self._validate_push_options(
             push_mode, write_through, retries, options
         )
-        for table, index, columns in self._batches(data):
+        for table, index, columns, metadata in self._batches(data):
             # A foreign handle can cache a different schema for the same name.
             if not isinstance(table, RestTable) or table._cluster is not self._cluster:
                 table = self._cluster.table(table.get_name())
-            destination_columns = table.list_columns()
+                metadata = None
+            destination_columns = (
+                metadata.list_columns()
+                if metadata is not None
+                else table.list_columns()
+            )
             for request in self._row_requests(
                 table.get_name(),
                 index,
@@ -1183,14 +1206,19 @@ class AsyncRestWriter(_RestWriter):
         deduplication = self._validate_push_options(
             push_mode, write_through, retries, options
         )
-        for table, index, columns in self._batches(data):
+        for table, index, columns, metadata in self._batches(data):
             # A foreign handle can cache a different schema for the same name.
             if (
                 not isinstance(table, AsyncRestTable)
                 or table._cluster is not self._cluster
             ):
                 table = self._cluster.table(table.get_name())
-            destination_columns = await table.list_columns_async()
+                metadata = None
+            destination_columns = (
+                metadata.list_columns()
+                if metadata is not None
+                else await table.list_columns_async()
+            )
             for request in self._row_requests(
                 table.get_name(),
                 index,
