@@ -637,6 +637,7 @@ def test_rest_write_fetches_each_table_schema_once(rest_connection, table_name):
         assert table.list_columns()[0].name == "n"
         assert table.get_shard_size() == datetime.timedelta(days=1)
         assert not table.has_ttl()
+        assert table.column_index_by_id("n") == 0
     assert sum(r.method == "GET" for r in requests) == 2
 
 

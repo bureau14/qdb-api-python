@@ -197,15 +197,38 @@ def test_table_layout(endpoint_table):
     assert expected == got
 
 
-def test_column_lookup(table):
+@conftest.override_cluster_endpoints()
+def test_column_lookup(endpoint_table):
+    table = endpoint_table
     assert table.column_index_by_id("the_double") == 0
     assert table.column_index_by_id("the_blob") == 1
     assert table.column_index_by_id("the_string") == 2
     assert table.column_index_by_id("the_int64") == 3
     assert table.column_index_by_id("the_ts") == 4
 
+    for index, col in enumerate(table.list_columns()):
+        assert table.column_index_by_id(col.name) == index
+        assert table.column_id_by_index(index) == col.name
+        assert table.column_type_by_id(col.name) == col.type
+        assert table.column_type_by_index(index) == col.type
+        info = table.column_info_by_index(index)
+        assert (info.name, info.type, info.symtable) == (
+            col.name,
+            col.type,
+            col.symtable,
+        )
+
     with pytest.raises(quasardb.Error):
         table.column_index_by_id("foobar")
+    with pytest.raises(quasardb.Error):
+        table.column_type_by_id("foobar")
+    with pytest.raises(quasardb.Error):
+        table.column_info_by_index(len(table.list_columns()))
+    assert table.column_id_by_index(np.int64(0)) == "the_double"
+    with pytest.raises(TypeError):
+        table.column_info_by_index(0.5)
+    with pytest.raises(TypeError):
+        table.column_info_by_index(-1)
 
     with pytest.raises(TypeError):
         table.column_index_by_id(None)

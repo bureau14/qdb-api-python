@@ -710,6 +710,27 @@ class _TableMetadata:
     def list_columns(self) -> List[ColumnInfo]:
         return [ColumnInfo(*column) for column in self._columns]
 
+    def column_index_by_id(self, alias: str) -> int:
+        if not isinstance(alias, str):
+            raise TypeError("Expected a column name")
+        for index, (_, name, _) in enumerate(self._columns):
+            if name == alias:
+                return index
+        raise Error(f"Column not found: {alias}")
+
+    def column_info_by_index(self, index: int) -> ColumnInfo:
+        # Native takes an unsigned index. Python would select from the end.
+        if index < 0:
+            raise TypeError("Expected a non-negative column index")
+        try:
+            column = self._columns[index]
+        except IndexError:
+            raise Error(f"Column index out of bounds: {index}") from None
+        return ColumnInfo(*column)
+
+    def column_type_by_id(self, alias: str) -> ColumnType:
+        return self._columns[self.column_index_by_id(alias)][0]
+
 
 class _RestTable:
     def __init__(self, name: str) -> None:
@@ -788,6 +809,31 @@ class RestTable(_RestTable):
         """Return whether the table has a nonzero TTL."""
         return bool(self.get_ttl())
 
+    def column_index_by_id(self, alias: str) -> int:
+        """Return the zero-based data column index for a name."""
+        metadata = self._get_metadata()
+        return metadata.column_index_by_id(alias)
+
+    def column_type_by_id(self, alias: str) -> ColumnType:
+        """Return the type of the named data column."""
+        metadata = self._get_metadata()
+        return metadata.column_type_by_id(alias)
+
+    def column_info_by_index(self, index: int) -> ColumnInfo:
+        """Return an independent copy of the data column at the given index."""
+        metadata = self._get_metadata()
+        return metadata.column_info_by_index(index)
+
+    def column_id_by_index(self, index: int) -> str:
+        """Return the name of the data column at the given index."""
+        column = self.column_info_by_index(index)
+        return column.name
+
+    def column_type_by_index(self, index: int) -> ColumnType:
+        """Return the type of the data column at the given index."""
+        column = self.column_info_by_index(index)
+        return column.type
+
     def create(
         self,
         columns: Sequence[ColumnInfo],
@@ -840,6 +886,31 @@ class AsyncRestTable(_RestTable):
     async def has_ttl_async(self) -> bool:
         """Return whether the table has a nonzero TTL."""
         return bool(await self.get_ttl_async())
+
+    async def column_index_by_id_async(self, alias: str) -> int:
+        """Return the zero-based data column index for a name."""
+        metadata = await self._get_metadata()
+        return metadata.column_index_by_id(alias)
+
+    async def column_type_by_id_async(self, alias: str) -> ColumnType:
+        """Return the type of the named data column."""
+        metadata = await self._get_metadata()
+        return metadata.column_type_by_id(alias)
+
+    async def column_info_by_index_async(self, index: int) -> ColumnInfo:
+        """Return an independent copy of the data column at the given index."""
+        metadata = await self._get_metadata()
+        return metadata.column_info_by_index(index)
+
+    async def column_id_by_index_async(self, index: int) -> str:
+        """Return the name of the data column at the given index."""
+        column = await self.column_info_by_index_async(index)
+        return column.name
+
+    async def column_type_by_index_async(self, index: int) -> ColumnType:
+        """Return the type of the data column at the given index."""
+        column = await self.column_info_by_index_async(index)
+        return column.type
 
     async def create_async(
         self,
