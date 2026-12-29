@@ -740,14 +740,14 @@ class _RestTable:
     def get_name(self) -> str:
         return self._name
 
-    def _schema_request(self) -> Dict[str, Any]:
+    def _table_request(self, method: str) -> Dict[str, Any]:
         segment = quote(self._name, safe="")
         # quote leaves dots unescaped. HTTPX removes a whole "." or ".."
         # segment when it joins the table path to the base URL.
         if segment in (".", ".."):
             segment = segment.replace(".", "%2E")
         return {
-            "method": "GET",
+            "method": method,
             "url": "tables/" + segment,
             "headers": {},
         }
@@ -782,7 +782,7 @@ class RestTable(_RestTable):
     def __init__(self, cluster: RestCluster, name: str) -> None:
         super().__init__(name)
         self._cluster = cluster
-        # A concurrent lookup must finish before creation invalidates the schema.
+        # Serialize metadata lookups with creation and removal on this handle.
         self._schema_lock = threading.Lock()
 
     def _get_metadata(self, *, refresh: bool = False) -> _TableMetadata:
@@ -791,7 +791,7 @@ class RestTable(_RestTable):
             if refresh:
                 self._metadata = None
             if self._metadata is None:
-                body = self._cluster._send_request(self._schema_request())
+                body = self._cluster._send_request(self._table_request("GET"))
                 self._metadata = _TableMetadata(body)
             return self._metadata
 
@@ -847,6 +847,13 @@ class RestTable(_RestTable):
         column = self.column_info_by_index(index)
         return column.type
 
+    def remove(self) -> None:
+        """Remove the table, raising AliasNotFoundError if it does not exist."""
+        self._cluster._require_open()
+        with self._schema_lock:
+            self._metadata = None
+            self._cluster._send_request(self._table_request("DELETE"))
+
     def create(
         self,
         columns: Sequence[ColumnInfo],
@@ -873,7 +880,7 @@ class AsyncRestTable(_RestTable):
     def __init__(self, cluster: AsyncRestCluster, name: str) -> None:
         super().__init__(name)
         self._cluster = cluster
-        # A concurrent lookup must finish before creation invalidates the schema.
+        # Serialize metadata lookups with creation and removal on this handle.
         self._schema_lock = asyncio.Lock()
 
     async def _get_metadata(self, *, refresh: bool = False) -> _TableMetadata:
@@ -882,7 +889,7 @@ class AsyncRestTable(_RestTable):
             if refresh:
                 self._metadata = None
             if self._metadata is None:
-                body = await self._cluster._send_request(self._schema_request())
+                body = await self._cluster._send_request(self._table_request("GET"))
                 self._metadata = _TableMetadata(body)
             return self._metadata
 
@@ -937,6 +944,13 @@ class AsyncRestTable(_RestTable):
         """Return the type of the data column at the given index."""
         column = await self.column_info_by_index_async(index)
         return column.type
+
+    async def remove_async(self) -> None:
+        """Remove the table, raising AliasNotFoundError if it does not exist."""
+        self._cluster._require_open()
+        async with self._schema_lock:
+            self._metadata = None
+            await self._cluster._send_request(self._table_request("DELETE"))
 
     async def create_async(
         self,
