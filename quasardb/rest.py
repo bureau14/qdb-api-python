@@ -76,6 +76,10 @@ _arrow_types = {
     ColumnType.Symbol: pa.string(),
     ColumnType.Timestamp: pa.timestamp("ns"),
 }
+_index_types = {
+    np.dtype(f"datetime64[{unit}]"): pa.timestamp(unit)
+    for unit in ("s", "ms", "us", "ns")
+}
 _push_modes = {
     WriterPushMode.Async: "async",
     WriterPushMode.Fast: "fast",
@@ -811,25 +815,28 @@ class RestWriterData:
         self,
         table: Union[RestTable, AsyncRestTable],
         index: NDArrayTime,
-        columns: List[MaskedArrayAny],
+        columns: Sequence[np.ndarray],
     ) -> None:
-        """Stage a batch with one value per timestamp in every column.
+        """Stage plain or masked arrays with one value per timestamp.
 
+        The index must use datetime64 seconds, milliseconds, microseconds or
+        nanoseconds. The server must support the supplied Arrow timestamp unit.
         Raise InvalidArgumentError if any column length differs from the index.
         """
-        # Native WriterData also requires nanoseconds. Casting integers here
-        # would silently interpret inputs such as Unix seconds as nanoseconds.
+        # Arrow timestamps carry their unit. Bare integers have no such unit,
+        # and a stepped NumPy unit such as 2s has no Arrow equivalent.
         index = np.asarray(index)
-        if index.dtype != np.dtype("datetime64[ns]"):
+        if index.dtype not in _index_types:
             raise IncompatibleTypeError(
-                "The write index must have dtype datetime64[ns]"
+                f"Expected a datetime64 index in s, ms, us or ns, got {index.dtype}"
             )
-        for column in columns:
+        arrays = [np.ma.asarray(column) for column in columns]
+        for column in arrays:
             if len(column) != len(index):
                 raise InvalidArgumentError(
                     "every data array should be exactly the same length as the index array"
                 )
-        self.batches.append((table, index, columns))
+        self.batches.append((table, index, arrays))
 
 
 class _RestWriter:
@@ -892,7 +899,7 @@ class _RestWriter:
     ) -> Iterator[Dict[str, Any]]:
         """Encode one table in order, applying the same deduplication keys to every slice."""
         schema = pa.schema(
-            [("$table", pa.string()), ("$timestamp", pa.timestamp("ns"))]
+            [("$table", pa.string()), ("$timestamp", _index_types[index.dtype])]
             + [(col.name, _arrow_types[col.type]) for col in destination_columns]
         )
         params = {"push-mode": _push_modes[push_mode]}
@@ -1130,7 +1137,7 @@ def _encode_arrow_batch(
     try:
         arrays = [
             pa.array([name] * len(index), type=pa.string()),
-            pa.array(index, type=pa.timestamp("ns")),
+            pa.array(index, type=schema.field(1).type),
         ]
         for field, column in zip(list(schema)[2:], columns):
             values = column.data
