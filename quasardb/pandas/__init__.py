@@ -38,7 +38,7 @@ import quasardb
 import quasardb.numpy as qdbnp
 import quasardb.table_cache as table_cache
 from quasardb.quasardb import Cluster, Table, Writer
-from quasardb.typing import DType, MaskedArrayAny, Range, RangeSet
+from quasardb.typing import ClusterConnection, DType, MaskedArrayAny, Range, RangeSet
 
 logger = logging.getLogger("quasardb.pandas")
 
@@ -92,7 +92,7 @@ TableLike = Union[str, Table]
 
 
 def query(
-    cluster: Cluster,
+    cluster: ClusterConnection,
     query: str,
     index: Optional[Union[str, int]] = None,
     blobs: bool = False,
@@ -168,7 +168,7 @@ def query(
 
 
 def stream_query(
-    cluster: Cluster,
+    cluster: ClusterConnection,
     query: str,
     *,
     index: Optional[Union[str, int]] = None,
@@ -202,9 +202,13 @@ def stream_query(
       `query()`.
 
     batch_size : optional[int]
-      The maximum amount of rows per yielded DataFrame. If unset, uses 2^16
-      (65536) rows as batch size by default. A value of 0 disables batching
-      and yields the entire result as a single DataFrame.
+      The maximum number of rows per yielded DataFrame. If unset, uses 2^16
+      (65536) rows as batch size by default. Native clusters fill each DataFrame
+      except the last. With batch_size=0, native connections yield the entire
+      result as one DataFrame and REST connections raise InvalidArgumentError.
+      The REST server accepts integer batch sizes
+      from 2048 through 65536 rows, inclusive. Any DataFrame may contain fewer
+      rows than requested.
 
     Examples:
     ---------
