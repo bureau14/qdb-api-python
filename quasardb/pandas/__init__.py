@@ -33,6 +33,7 @@ import logging
 import warnings
 from datetime import timedelta
 from typing import (
+    TYPE_CHECKING,
     Any,
     AsyncGenerator,
     Dict,
@@ -49,6 +50,9 @@ import quasardb.numpy as qdbnp
 import quasardb.table_cache as table_cache
 from quasardb.quasardb import Cluster, Table
 from quasardb.typing import ClusterConnection, DType, MaskedArrayAny, Range, RangeSet
+
+if TYPE_CHECKING:
+    from quasardb.rest import AsyncRestTable, AsyncRestWriter
 
 logger = logging.getLogger("quasardb.pandas")
 
@@ -672,6 +676,123 @@ def write_dataframe(
         write_through=write_through,
         retries=retries,
         **kwargs,
+    )
+
+
+async def write_dataframes_async(
+    dfs: Union[
+        Dict[qdbnp.WriteTableLike, pd.DataFrame],
+        List[Tuple[qdbnp.WriteTableLike, pd.DataFrame]],
+    ],
+    cluster: quasardb.AsyncRestCluster,
+    *,
+    create: bool = False,
+    shard_size: Optional[timedelta] = None,
+    # numpy.write_arrays_async passthrough options
+    dtype: Optional[
+        Union[DType, Dict[str, Optional[DType]], List[Optional[DType]]]
+    ] = None,
+    push_mode: quasardb.WriterPushMode = quasardb.WriterPushMode.Transactional,
+    deduplicate: Union[bool, str, List[str]] = False,
+    deduplication_mode: str = "drop",
+    infer_types: bool = True,
+    writer: Optional[AsyncRestWriter] = None,
+) -> List[AsyncRestTable]:
+    """
+    Store dataframes into a table. See numpy.write_arrays_async() for the
+    dtype, push_mode, deduplicate, deduplication_mode and infer_types options.
+
+    Parameters:
+    -----------
+
+    dfs: dict[str | quasardb.Table | RestTable | AsyncRestTable, pd.DataFrame] | list[tuple[str | quasardb.Table | RestTable | AsyncRestTable, pd.DataFrame]]
+      This can be either a dict that maps table (either objects or names) to a dataframe, or a list
+      of (table, dataframe) pairs.
+      An empty collection raises InvalidArgumentError.
+
+    cluster: quasardb.AsyncRestCluster
+      Active asynchronous REST connection to the QuasarDB cluster.
+
+    create: optional bool
+      Whether to create the table. Defaults to False.
+
+    shard_size: optional datetime.timedelta
+      The shard size of the timeseries you wish to create when `create` is True.
+
+    writer: optional AsyncRestWriter
+      Supply a writer obtained from `cluster.writer()` on the same connection.
+
+    Returns a list of AsyncRestTable handles in input order. Awaiting a write
+    defaults to Transactional. WriterPushMode.Async selects buffered server
+    acknowledgement.
+
+    Adapter validation failures leave created tables in place without submitting
+    rows. Earlier REST requests can commit before a later request fails.
+    """
+    qdbnp._validate_write_connection(cluster, writer, asynchronous=True)
+    data_by_table = []
+    for target, df in _normalize_frames(dfs, create, shard_size):
+        table = table_cache.resolve(target, cluster)
+        assert isinstance(df, pd.DataFrame)
+        if create:
+            columns = _infer_columns(df)
+            try:
+                if not shard_size:
+                    await table.create_async(columns)
+                else:
+                    await table.create_async(columns, shard_size)
+            except quasardb.AliasAlreadyExistsError:
+                # The existing table can have a different column order or types.
+                pass
+        schema = await table.list_columns_async()
+        data_by_table.append((table, _prepare_frame(df, schema)))
+
+    return await qdbnp.write_arrays_async(
+        data_by_table,
+        cluster,
+        table=None,
+        index=None,
+        dtype=dtype,
+        push_mode=push_mode,
+        deduplicate=deduplicate,
+        deduplication_mode=deduplication_mode,
+        infer_types=infer_types,
+        writer=writer,
+    )
+
+
+async def write_dataframe_async(
+    df: pd.DataFrame,
+    cluster: quasardb.AsyncRestCluster,
+    table: qdbnp.WriteTableLike,
+    *,
+    create: bool = False,
+    shard_size: Optional[timedelta] = None,
+    # numpy.write_arrays_async passthrough options
+    dtype: Optional[
+        Union[DType, Dict[str, Optional[DType]], List[Optional[DType]]]
+    ] = None,
+    push_mode: quasardb.WriterPushMode = quasardb.WriterPushMode.Transactional,
+    deduplicate: Union[bool, str, List[str]] = False,
+    deduplication_mode: str = "drop",
+    infer_types: bool = True,
+    writer: Optional[AsyncRestWriter] = None,
+) -> List[AsyncRestTable]:
+    """
+    Store a single dataframe into a table. Takes the same arguments as `write_dataframes_async`, except only
+    a single df/table combination.
+    """
+    return await write_dataframes_async(
+        [(table, df)],
+        cluster,
+        create=create,
+        shard_size=shard_size,
+        dtype=dtype,
+        push_mode=push_mode,
+        deduplicate=deduplicate,
+        deduplication_mode=deduplication_mode,
+        infer_types=infer_types,
+        writer=writer,
     )
 
 

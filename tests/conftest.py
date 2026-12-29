@@ -13,6 +13,7 @@ import pprint
 from functools import partial
 
 import quasardb
+import quasardb.numpy as qdbnp
 import quasardb.pandas as qdbpd
 
 pp = pprint.PrettyPrinter()
@@ -109,6 +110,25 @@ def adapter_query(query_mode, cluster_settings, qdbd_connection):
                     batches = adapter.stream_query_async(conn, query, **kwargs)
                     return [batch async for batch in batches]
                 return await adapter.query_async(conn, query, **kwargs)
+
+        return asyncio.run(run())
+
+    return execute
+
+
+@pytest.fixture
+def adapter_write(query_mode, cluster_settings, qdbd_connection):
+    def execute(adapter, data, table, **kwargs):
+        if query_mode == "sync":
+            if adapter is qdbnp:
+                return adapter.write_arrays(data, qdbd_connection, table, **kwargs)
+            return adapter.write_dataframe(data, qdbd_connection, table, **kwargs)
+
+        async def run():
+            async with quasardb.AsyncRestCluster(**cluster_settings) as conn:
+                if adapter is qdbnp:
+                    return await adapter.write_arrays_async(data, conn, table, **kwargs)
+                return await adapter.write_dataframe_async(data, conn, table, **kwargs)
 
         return asyncio.run(run())
 

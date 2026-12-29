@@ -141,16 +141,14 @@ def test_dataframe_can_read_ranges(
     assert df5.shape[0] == (row_count / 4) * 3
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
 def test_write_dataframe(
-    qdbpd_write_fn, df_with_table, qdbd_connection, native_connection
+    adapter_write, df_with_table, qdbd_connection, native_connection
 ):
     (ctype, dtype, df, table) = df_with_table
 
     # We always need to infer
-    qdbpd_write_fn(
-        df, qdbd_connection, qdbd_connection.table(table.get_name()), infer_types=True
-    )
+    adapter_write(qdbpd, df, qdbd_connection.table(table.get_name()), infer_types=True)
     res = qdbpd.read_dataframe(native_connection, table)
 
     _assert_df_equal(df, res)

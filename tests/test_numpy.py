@@ -39,24 +39,6 @@ def _read_single_column(conn, table, column, *, ranges=None):
     return idx, xs[column]
 
 
-def _write_single_column(
-    conn, table, column, data, index, *, dtype=None, infer_types=True, **kwargs
-):
-    payload = {column: data}
-    if dtype is not None:
-        dtype = {column: dtype}
-
-    return qdbnp.write_arrays(
-        payload,
-        conn,
-        table,
-        index=index,
-        dtype=dtype,
-        infer_types=infer_types,
-        **kwargs,
-    )
-
-
 ######
 #
 # Array tests
@@ -65,9 +47,9 @@ def _write_single_column(
 
 
 @conftest.override_cdtypes("native")
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
 def test_array_read_write_native_dtypes(
-    array_with_index_and_table, qdbd_connection, native_connection
+    array_with_index_and_table, adapter_write, qdbd_connection, native_connection
 ):
     """
     * qdbnp.write_arrays()
@@ -76,13 +58,12 @@ def test_array_read_write_native_dtypes(
     (ctype, dtype, data, index, table) = array_with_index_and_table
 
     col = table.column_id_by_index(0)
-    _write_single_column(
-        qdbd_connection,
+    adapter_write(
+        qdbnp,
+        {col: data},
         qdbd_connection.table(table.get_name()),
-        col,
-        data,
-        index,
-        dtype=dtype,
+        index=index,
+        dtype={col: dtype},
         infer_types=False,
     )
 
@@ -92,9 +73,9 @@ def test_array_read_write_native_dtypes(
 
 
 @conftest.override_cdtypes("inferrable")
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
 def test_array_read_write_inferrable_dtypes(
-    array_with_index_and_table, qdbd_connection, native_connection
+    array_with_index_and_table, adapter_write, native_connection
 ):
     """
     * qdbnp.write_arrays()
@@ -103,9 +84,7 @@ def test_array_read_write_inferrable_dtypes(
     (ctype, dtype, data, index, table) = array_with_index_and_table
 
     col = table.column_id_by_index(0)
-    _write_single_column(
-        qdbd_connection, table.get_name(), col, data, index, infer_types=True
-    )
+    adapter_write(qdbnp, {col: data}, table.get_name(), index=index, infer_types=True)
 
     res = _read_single_column(native_connection, table, col)
     assert_indexed_arrays_equal((index, data), res)
@@ -206,8 +185,13 @@ def test_provide_index_as_dict(array_with_index_and_table, qdbd_connection):
 
 
 @conftest.override_cdtypes("native")
+@conftest.override_cluster_endpoints(
+    transports=("native", "rest-http"),
+    security=("insecure",),
+    query_modes=("sync", "async"),
+)
 def test_provide_index_as_dict_has_no_side_effects_sc16279(
-    array_with_index_and_table, qdbd_connection
+    array_with_index_and_table, adapter_write, native_connection
 ):
     """
     In earlier versions of the API, we `pop`'ed the $timestamp from the provided dict without making a
@@ -222,16 +206,19 @@ def test_provide_index_as_dict_has_no_side_effects_sc16279(
     col = table.column_id_by_index(0)
 
     dict_ = {"$timestamp": index, col: data}
-    qdbnp.write_arrays(
-        dict_,
-        qdbd_connection,
-        table,
-        dtype=dtype,
-        infer_types=False,
-        truncate=True,
-    )
+    adapter_write(qdbnp, dict_, table, dtype=dtype, infer_types=False)
+    assert dict_["$timestamp"] is index
 
-    assert "$timestamp" in dict_
+    # Reuse the input with a conflicting timestamp. The explicit index must
+    # target the original rows for deduplication to drop every duplicate.
+    shifted = index + np.timedelta64(1, "ns")
+    dict_["$timestamp"] = shifted
+    adapter_write(qdbnp, dict_, table, index=index, deduplicate="$timestamp")
+    assert dict_["$timestamp"] is shifted
+    assert dict_[col] is data
+    assert_indexed_arrays_equal(
+        (index, data), _read_single_column(native_connection, table, col)
+    )
 
 
 ######
@@ -249,7 +236,7 @@ def test_provide_index_as_dict_has_no_side_effects_sc16279(
 ######
 
 
-@conftest.override_cluster_endpoints()
+@conftest.override_cluster_endpoints(query_modes=("sync", "async"))
 @pytest.mark.parametrize(
     "options,error",
     [
@@ -259,14 +246,14 @@ def test_provide_index_as_dict_has_no_side_effects_sc16279(
     ],
     ids=["unknown-mode", "missing-column", "invalid-type"],
 )
-def test_invalid_deduplication_options(qdbd_connection, table_name, options, error):
+def test_invalid_deduplication_options(
+    adapter_write, qdbd_connection, table_name, options, error
+):
     table = qdbd_connection.table(table_name)
     table.create([quasardb.ColumnInfo(quasardb.ColumnType.Int64, "n")])
     index = np.array(["2026-01-01"], dtype="datetime64[ns]")
     with pytest.raises(error):
-        qdbnp.write_arrays(
-            [np.array([1])], qdbd_connection, table, index=index, **options
-        )
+        adapter_write(qdbnp, [np.array([1])], table, index=index, **options)
 
 
 @conftest.override_cluster_endpoints()

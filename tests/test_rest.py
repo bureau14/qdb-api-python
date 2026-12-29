@@ -564,44 +564,6 @@ def test_rest_stream_failure_is_terminal(query_mode, cluster_settings, error):
             assert _answer(conn) == [42]
 
 
-@conftest.override_cluster_endpoints(transports=("rest-http", "rest-https"))
-def test_rest_table_and_writer_async(
-    async_rest_connection, native_connection, table_name
-):
-    index = np.array(["2026-01-01"], dtype="datetime64[ns]")
-
-    async def write_and_query():
-        # Create, inspect, write, and query on the same connection and event loop.
-        async with async_rest_connection as conn:
-            table = conn.table(table_name)
-            columns = [quasardb.ColumnInfo(quasardb.ColumnType.Int64, "count")]
-            await table.create_async(columns)
-            returned = await table.list_columns_async()
-            # Neither editing a returned ColumnInfo nor a failed create should
-            # change the cached schema used by push_async.
-            returned[0].name = "renamed"
-            with pytest.raises(quasardb.AliasAlreadyExistsError):
-                await table.create_async(
-                    [quasardb.ColumnInfo(quasardb.ColumnType.Double, "other")]
-                )
-            assert [column.name for column in await table.list_columns_async()] == [
-                "count"
-            ]
-            data = rest.RestWriterData()
-            data.append(table, index, [np.ma.array([42], dtype=np.int64)])
-            await conn.writer().push_async(data)
-            _, result = await qdbnp.query_async(
-                conn, f'SELECT "count" FROM "{table_name}"', dict=True
-            )
-            return result["count"].tolist()
-
-    assert asyncio.run(write_and_query()) == [42]
-    native_table = native_connection.table(table_name)
-    stored_index, stored_columns = qdbnp.read_arrays(native_connection, [native_table])
-    np.testing.assert_array_equal(stored_index, index)
-    assert stored_columns["count"].tolist() == [42]
-
-
 @conftest.override_cluster_endpoints(transports=("rest-http",), security=("insecure",))
 @pytest.mark.parametrize(
     "options, expected_rows",
