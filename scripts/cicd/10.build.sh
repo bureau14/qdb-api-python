@@ -41,16 +41,9 @@ function relabel_wheel {
     fi
 }
 
-# TEMPORARY(QDB-20060): remove once quasardb-build runs on RHEL8 (glibc 2.28).
-# A wheel linked against an archive compiled on glibc 2.28 cannot go below
-# manylinux_2_28; raise the floor below to 28 at that point.
-#
-# auditwheel names the repaired wheel after the lowest manylinux policy its
-# glibc symbol versions allow, next to the policy requested with --plat. Linux
-# wheels must keep installing on glibc 2.26 (Amazon Linux 2); a higher floor
-# means a symbol bound to a newer glibc version, see
-# quasardb/detail/glibc_compat.cpp.
-QDB_MANYLINUX_MAX_FLOOR="${QDB_MANYLINUX_MAX_FLOOR:-26}"
+# auditwheel can add a lower compatible tag alongside the requested one.
+# Reject wheels whose lowest tag requires a newer glibc than RHEL 8 provides.
+QDB_MANYLINUX_MAX_FLOOR="${QDB_MANYLINUX_MAX_FLOOR:-28}"
 
 function check_manylinux_floor {
     wheel="$1"

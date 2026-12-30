@@ -3,7 +3,7 @@ ARG ARCH="x86_64"
 ARG PLATFORM="${POLICY}_${ARCH}"
 ARG TAG="latest"
 # The image quasardb-build compiles in; multi-arch, so --from resolves to $ARCH.
-ARG BUILDER_IMAGE="bureau14/builder:rhel7"
+ARG BUILDER_IMAGE="bureau14/builder:rhel8"
 
 FROM ${BUILDER_IMAGE} AS toolchain
 
@@ -22,8 +22,7 @@ ARG PYTHON_VERSION
 # libstdc++ (-static-libstdc++) rather than the gcc-toolset this image ships.
 # The manylinux policy only constrains what the wheel depends on at runtime,
 # and a statically linked libstdc++ is not a dependency, so the wheel stays
-# manylinux_2_28 compliant. The toolchain was built against glibc 2.26 and
-# runs on this image's glibc 2.28 unchanged.
+# manylinux_2_28 compliant. The builder and the wheel image both use glibc 2.28.
 COPY --from=toolchain /usr/local/gcc16 /usr/local/gcc16
 
 # We need to ensure that the container user has the same UID and GID as the host buildkite agent to use the `propagate-uid-gid` feature of the docker plugin.

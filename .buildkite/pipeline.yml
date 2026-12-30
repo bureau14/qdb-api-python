@@ -18,7 +18,7 @@ steps:
         # built by quasardb-build with gcc16, so the extension must be compiled
         # and linked with gcc16 as well: its libstdc++ is the only one that
         # defines the symbols the archive references. docker/Dockerfile copies
-        # the toolchain from bureau14/builder:rhel7 to this path.
+        # the toolchain from bureau14/builder:rhel8 to this path.
         - with: { os: linux }
           container: { compose: docker/docker-compose.yml, run: pypa }
           env:
